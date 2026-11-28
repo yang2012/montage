@@ -56,6 +56,25 @@ class TTSSelector(BaseTool):
                 "description": "Required API host, e.g. fal.ai, atlascloud, replicate.",
             },
             "text": {"type": "string"},
+            "reference_wav_path": {
+                "type": "string",
+                "description": "Local reference WAV/audio file for zero-shot voice cloning providers such as voxcpm2_local_tts.",
+            },
+            "voice_mode": {
+                "type": "string",
+                "enum": ["reference", "unconditioned"],
+                "description": "Voice conditioning mode for local zero-shot TTS providers such as voxcpm2_local_tts.",
+            },
+            "style_prefix": {
+                "type": "string",
+                "description": "Chinese-only delivery cue for voxcpm2_local_tts (e.g. '平静、坚定').",
+            },
+            "reference_speed_atempo": {
+                "type": "number",
+                "minimum": 0.7,
+                "maximum": 1.4,
+                "description": "Reference tempo multiplier for voxcpm2_local_tts speaking-rate control.",
+            },
             "voice_id": {
                 "type": "string",
                 "description": "Provider-specific voice ID. Passed through to the selected TTS provider.",
@@ -264,6 +283,11 @@ class TTSSelector(BaseTool):
                 raise ValueError("model and model_id disagree")
             adapted["model_id"] = inputs["model"]
             adapted.pop("model", None)
+        if tool.name == "voxcpm2_local_tts":
+            speed = inputs.get("speaking_rate", inputs.get("speed"))
+            if speed is not None and "reference_speed_atempo" not in adapted:
+                adapted["reference_speed_atempo"] = float(speed)
+            return adapted
         if tool.name not in {"azure_tts", "mai_tts"}:
             return adapted
 
@@ -325,6 +349,17 @@ class TTSSelector(BaseTool):
                     and score_item.tool_name in tool_by_name
                 ):
                     return tool_by_name[score_item.tool_name], score_item
+        elif not inputs.get("preferred_tool"):
+            import os
+
+            pinned_local = os.environ.get("TTS_LOCAL_MODEL", "").strip().lower()
+            if pinned_local in {"voxcpm2", "voxcpm2-local", "voxcpm2_local_tts"}:
+                if "voxcpm2_local_tts" in tool_by_name:
+                    score_obj = next(
+                        (s for s in rankings if s.tool_name == "voxcpm2_local_tts"),
+                        None,
+                    )
+                    return tool_by_name["voxcpm2_local_tts"], score_obj
 
         for score_item in rankings:
             if score_item.tool_name in tool_by_name:

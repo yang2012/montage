@@ -164,6 +164,79 @@ class ComfyUIClient:
         self.last_timing: dict[str, Any] | None = None
         self._probe_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
 
+    @property
+    def supervisor_url(self) -> str | None:
+        raw = (os.environ.get("COMFYUI_SUPERVISOR_URL") or "").strip()
+        return raw.rstrip("/") if raw else None
+
+    @staticmethod
+    def _unit_for_url(url: str) -> str:
+        port = urlsplit(url).port
+        if port == 8197:
+            return "h3image-image.service"
+        if port == 8198:
+            return "comfyui-hd2k.service"
+        return "comfyui.service"
+
+    def supervisor_reachable(self) -> bool:
+        """True when a Spark executor supervisor is configured and alive."""
+        sup = self.supervisor_url
+        if not sup:
+            return False
+
+        def _probe() -> bool:
+            try:
+                kwargs: dict[str, Any] = {"timeout": 3}
+                if requests.get is _ORIG_REQUESTS_GET and _is_private_or_loopback_url(sup):
+                    kwargs["proxies"] = {"http": None, "https": None}
+                resp = requests.get(f"{sup}/health", **kwargs)
+                if resp.status_code == 200:
+                    return True
+                resp2 = requests.get(f"{sup}/status", **kwargs)
+                return resp2.status_code == 200
+            except Exception:
+                return False
+
+        return bool(self._cached_probe("supervisor_health", sup, _probe))
+
+    def ensure_running(self, timeout_sec: int = 240) -> bool:
+        """Ensure the target ComfyUI instance is up, waking via supervisor if configured.
+
+        On DGX Spark, video (:8188) and HD-2K (:8198) ComfyUI instances sleep
+        when idle to free ~61GB RAM/VRAM and are raised in ~6s by
+        ``drama-executor-supervisor.service`` (:8300) via ``POST /ensure``.
+        """
+        if self.is_available():
+            return True
+        sup = self.supervisor_url
+        if not sup:
+            return False
+        parsed = urlsplit(self.server_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        unit = self._unit_for_url(self.server_url)
+        kwargs: dict[str, Any] = {
+            "json": {"port": port, "unit": unit, "timeoutSec": timeout_sec},
+            "timeout": timeout_sec + 30,
+        }
+        if requests.post is _ORIG_REQUESTS_POST and _is_private_or_loopback_url(sup):
+            kwargs["proxies"] = {"http": None, "https": None}
+        try:
+            resp = requests.post(f"{sup}/ensure", **kwargs)
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:
+            raise ComfyUIError(
+                f"ComfyUI at {self.server_url} is stopped and supervisor {sup} "
+                f"could not start {unit}: {exc}"
+            ) from exc
+        if not payload.get("ready"):
+            raise ComfyUIError(
+                f"Supervisor {sup} did not report {unit} ready: "
+                f"{payload.get('error') or 'unknown reason'}"
+            )
+        self._probe_cache.clear()
+        return self.is_available()
+
     def _capability_url(self) -> str | None:
         if self._capability_env_var:
             return os.environ.get(self._capability_env_var)
@@ -578,6 +651,18 @@ class ComfyUIClient:
                 f"{self.server_url}/upload/image",
                 files={"image": (name, f, mime_type)},
                 timeout=30,
+            )
+        resp.raise_for_status()
+        return resp.json()["name"]
+
+    def upload_video(self, local_path: Path, name: str) -> str:
+        """Upload a local video into ComfyUI's input folder for LoadVideo nodes."""
+        mime_type = mimetypes.guess_type(local_path.name)[0] or "video/mp4"
+        with open(local_path, "rb") as f:
+            resp = self._http_post(
+                f"{self.server_url}/upload/image",
+                files={"image": (name, f, mime_type)},
+                timeout=120,
             )
         resp.raise_for_status()
         return resp.json()["name"]

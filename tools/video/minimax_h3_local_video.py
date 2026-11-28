@@ -1,26 +1,14 @@
-"""MiniMax H3 reference-to-video with native audio, on local open weights.
+"""MiniMax H3 reference-to-video with native audio on local open weights.
 
-A dedicated local path for the H3 <b>ref2va</b> graph: one reference still in,
-209 frames of 1024x576 / 24fps video with the model's own audio track out.
+Supports the full DGX Spark production recipe family:
+- ``ref2va-209`` (landscape 1024x576, 209 frames / 8.708s, 1 image, singlepass)
+- ``sol-attn-portrait-124`` (portrait 576x1024, 124 frames / 5.167s, 1 image, Sol-Attn)
+- ``multi-ref-turbo`` (1024x576 or 576x1024, 22..362 step-17 frames, 1..9 images + 0..3 motion videos)
+- ``omniref-vsa-124`` (landscape 1024x576, 124 frames / 5.167s, >=2 visible actors, FastH3 OmniRef + VSA)
 
-Why a tool of its own instead of ``comfyui_video`` with ``workflow_json``:
-the generic custom-workflow path deliberately does **not** inject prompts,
-seeds, or reference images, and it cannot upload a local file for a
-``LoadImage`` node. This recipe needs all three, and it has fixed geometry and
-frame count that must be enforced rather than guessed.
-
-Recipe facts (properties of the bundled graph, not knobs):
-
-===========================  ============================================
-Geometry                     1024x576
-Frames                       209 (= 8.708s at 24fps)
-Sampling                     4 steps, Ref2VA turbo LoRA, sigma shift
-Reference                    exactly one image, referenced as ``<Picture 1>``
-Audio                        native, generated with the picture
-===========================  ============================================
-
-Unsupported geometry or frame counts raise instead of being coerced: a silent
-resample here yields a file that looks plausible and is wrong.
+Enforces H3's ``5 + 17k`` frame grid, ``<Picture K>`` / ``<Video K>`` slot bounds,
+read-only CJK structure-field diagnostics, Spark ``:8300`` on-demand wake-up, and
+optional ``[4.1s -> end]`` tail audio fade/mute on 209-frame singlepass clips.
 """
 
 from __future__ import annotations
@@ -28,11 +16,20 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 from tools._comfyui.client import ComfyUIClient, ComfyUIError
+from tools._comfyui.h3_prompt_lint import (
+    FPS,
+    VALID_H3_FRAMES,
+    check_h3_reference_labels,
+    h3_frame_tier,
+    lint_h3_prompt_cjk,
+    snap_duration_to_h3_frames,
+)
 from tools._comfyui.metadata import (
     BUNDLED_MODEL_STACKS,
     COMFYUI_SETUP_OFFER,
@@ -55,24 +52,33 @@ from tools.base_tool import (
 from tools.video._shared import probe_output
 
 _WORKFLOWS = Path(__file__).resolve().parent.parent / "_comfyui" / "workflows"
-_BUNDLED = _WORKFLOWS / "minimax-h3-ref2va-209.json"
+_WORKFLOW_MAP = {
+    "ref2va-209": _WORKFLOWS / "minimax-h3-ref2va-209.json",
+    "sol-attn-portrait-124": _WORKFLOWS / "minimax-h3-sol-attn-portrait-124.json",
+    "multi-ref-turbo": _WORKFLOWS / "minimax-h3-multi-ref-turbo.json",
+    "omniref-vsa-124": _WORKFLOWS / "minimax-h3-omniref-vsa-124.json",
+}
 _STACK_KEY = "minimax-h3-ref2va-local"
+_OMNIREF_STACK_KEY = "minimax-h3-omniref-local"
 
+GEOMETRIES: dict[str, tuple[int, int]] = {
+    "16:9": (1024, 576),
+    "9:16": (576, 1024),
+}
 GEOMETRY = (1024, 576)
 FRAMES = 209
-FPS = 24
 DURATION_SEC = FRAMES / FPS  # 8.708333...
 
-# Node ids in the bundled graph. Custom API-format exports of the same H3
-# ref2va graph may use plain numeric ids instead of ``r2_*``, so _resolve_nodes
-# falls back to class_type lookup when workflow_path is supplied.
 _NODE_PROMPT = "r2_8"
 _NODE_SEED = "r2_12"
 _NODE_IMAGE = "r2_18"
 _OUTPUT_NODE = "r2_17"  # SaveVideo
 
 _REQUIRED_MODELS = [item["name"] for item in BUNDLED_MODEL_STACKS[_STACK_KEY]]
-_REQUIRED_NODES = (
+_REQUIRED_MODELS_OMNIREF = [
+    item["name"] for item in BUNDLED_MODEL_STACKS[_OMNIREF_STACK_KEY]
+]
+_REQUIRED_NODES_BASE = (
     "MiniMaxH3ReferenceToVideo",
     "MiniMaxH3SigmaShift",
     "ModelAttentionBackend",
@@ -85,7 +91,7 @@ _SUPPORTED_OPERATIONS = frozenset({"image_to_video", "reference_to_video"})
 
 class MinimaxH3LocalVideo(BaseTool):
     name = "minimax_h3_local_video"
-    version = "0.1.1"
+    version = "0.2.0"
     tier = ToolTier.GENERATE
     capability = "video_generation"
     provider = "comfyui"
@@ -97,53 +103,89 @@ class MinimaxH3LocalVideo(BaseTool):
     dependencies = []
     setup_offer = COMFYUI_SETUP_OFFER
     install_instructions = (
-        "Point COMFYUI_SERVER_URL (or COMFYUI_VIDEO_SERVER_URL) at a ComfyUI "
-        "instance with the MiniMax H3 ref2va open weights, then confirm the "
-        "model stack listed by this tool. Missing files report their destination "
-        "hint and download URL. "
-        f"Setup details: {COMFYUI_SETUP_OFFER['env_var']}."
+        "Point COMFYUI_SERVER_URL (or COMFYUI_VIDEO_SERVER_URL, e.g. "
+        "http://10.10.10.2:8188; optional COMFYUI_SUPERVISOR_URL=http://10.10.10.2:8300 "
+        "for on-demand wake-up) at a ComfyUI instance with the MiniMax H3 ref2va "
+        f"open weights. Setup details: {COMFYUI_SETUP_OFFER['env_var']}."
     )
     agent_skills = ["comfyui", "minimax-h3"]
 
-    capabilities = ["image_to_video", "reference_to_video", "native_audio", "local_generation"]
+    capabilities = [
+        "image_to_video",
+        "reference_to_video",
+        "multi_reference_video",
+        "native_audio",
+        "local_generation",
+    ]
     supports = {
         "image_to_video": True,
         "reference_to_video": True,
         "reference_image": True,
+        "multiple_reference_images": True,
+        "reference_video": True,
+        "aspect_ratio": True,
         "native_audio": True,
         "seed": True,
         "offline": True,
         "local_gpu": True,
         "text_to_video": False,
-        "fixed_geometry": f"{GEOMETRY[0]}x{GEOMETRY[1]}",
-        "fixed_frames": FRAMES,
         "fps": FPS,
+        "frame_grid": "22..362 step 17 (5 + 17k)",
         "custom_output_node": False,
     }
     fallback = "minimax_video"
     fallback_tools = ["minimax_video", "minimax_fal_video", "comfyui_video", "gemini_omni_video"]
     best_for = [
-        "Cinematic shots that need real generated motion plus diegetic audio",
-        "Filling a motion-required beat when no source footage exists",
-        "Zero-cost iteration on a local GPU instead of paying per clip",
+        "Cinematic landscape (1024x576) or portrait (576x1024) shots with native diegetic audio",
+        "Multi-reference character/scene/motion shots (1-9 images + 0-3 videos) on local GPU",
+        "Zero-cost seeded iteration across H3's 22..362 step-17 frame grid",
     ]
     not_good_for = [
         "Text-to-video without a reference still (generate a still first)",
-        "Any duration other than 8.708s per shot (cut the 209 frames instead)",
-        "Vertical or square deliverables — this recipe is fixed at 1024x576",
-        "On-screen dialogue or lip-sync — this graph has no audio reference input",
+        "Square (1:1) or arbitrary resolutions outside 1024x576 and 576x1024",
+        "Single shots longer than 362 frames / 15.083s (split and chain instead)",
     ]
     provider_matrix = {
-        "ref2va-209-1024x576": {
+        "ref2va-209": {
             "tool": "minimax_h3_local_video",
-            "workflow": _BUNDLED.name,
+            "workflow": _WORKFLOW_MAP["ref2va-209"].name,
             "geometry": "1024x576",
-            "frames": FRAMES,
+            "frames": 209,
             "fps": FPS,
             "native_audio": True,
             "mode": "local_gpu",
             "model_stack": _STACK_KEY,
-        }
+        },
+        "sol-attn-portrait-124": {
+            "tool": "minimax_h3_local_video",
+            "workflow": _WORKFLOW_MAP["sol-attn-portrait-124"].name,
+            "geometry": "576x1024",
+            "frames": 124,
+            "fps": FPS,
+            "native_audio": True,
+            "mode": "local_gpu",
+            "model_stack": _STACK_KEY,
+        },
+        "multi-ref-turbo": {
+            "tool": "minimax_h3_local_video",
+            "workflow": _WORKFLOW_MAP["multi-ref-turbo"].name,
+            "geometry": "1024x576 | 576x1024",
+            "frames": "22..362 (step 17)",
+            "fps": FPS,
+            "native_audio": True,
+            "mode": "local_gpu",
+            "model_stack": _STACK_KEY,
+        },
+        "omniref-vsa-124": {
+            "tool": "minimax_h3_local_video",
+            "workflow": _WORKFLOW_MAP["omniref-vsa-124"].name,
+            "geometry": "1024x576",
+            "frames": 124,
+            "fps": FPS,
+            "native_audio": True,
+            "mode": "local_gpu",
+            "model_stack": _OMNIREF_STACK_KEY,
+        },
     }
 
     input_schema = {
@@ -153,11 +195,24 @@ class MinimaxH3LocalVideo(BaseTool):
             "prompt": {
                 "type": "string",
                 "description": (
-                    "Motion and audio description for the shot. Reference the image as "
-                    "<Picture 1>; it is prepended when absent and the augmentation is "
-                    "reported in data.prompt_augmented. Describe what changes over the "
-                    "8.7s and name the diegetic audio, because H3 generates sound with "
-                    "the picture."
+                    "English motion and audio prompt (keep Chinese dialogue inside <d>[Chinese] ...</d>). "
+                    "Cite references as <Picture 1>..<Picture 9> and <Video 1>..<Video 3>."
+                ),
+            },
+            "recipe": {
+                "type": "string",
+                "enum": [
+                    "auto",
+                    "ref2va-209",
+                    "sol-attn-portrait-124",
+                    "multi-ref-turbo",
+                    "omniref-vsa-124",
+                ],
+                "default": "auto",
+                "description": (
+                    "Execution recipe. 'auto' picks Sol-Attn for 9:16 124f single-ref, "
+                    "OmniRef-VSA when visible_actors>=2 at 16:9 124f, ref2va-209 for "
+                    "default 16:9 209f single-ref, and multi-ref-turbo otherwise."
                 ),
             },
             "operation": {
@@ -167,30 +222,62 @@ class MinimaxH3LocalVideo(BaseTool):
             },
             "reference_image_path": {
                 "type": "string",
-                "description": "Local still used as the appearance reference (uploaded to ComfyUI)",
+                "description": "Primary local reference image (<Picture 1>).",
             },
             "reference_image_paths": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Single-item alias accepted from video_selector reference_to_video calls",
+                "maxItems": 9,
+                "description": "1-9 local reference image paths (<Picture 1>..<Picture 9>).",
+            },
+            "reference_video_path": {
+                "type": "string",
+                "description": "Optional single local motion-reference video (<Video 1>).",
+            },
+            "reference_video_paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 3,
+                "description": "0-3 local motion-reference videos (24fps, 2-15s; video-only conditioning).",
+            },
+            "visible_actors": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Hint for multi-actor scenes (>=2 routes 16:9 124f to omniref-vsa-124 when installed).",
             },
             "aspect_ratio": {
                 "type": "string",
+                "enum": ["16:9", "9:16"],
                 "default": "16:9",
-                "description": "Must be '16:9' (the bundled recipe is fixed at 1024x576).",
+            },
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "length": {
+                "type": "integer",
+                "description": "Exact frame count on H3's 5 + 17k grid (22..362). Defaults to 209 (16:9) or 124 (9:16).",
             },
             "duration": {
                 "type": ["number", "string"],
-                "description": "Optional duration check; anything outside ~8.7s raises instead of resampling.",
+                "description": "Target seconds (<=15.083s); snaps up to the covering 5 + 17k grid point when length is omitted.",
+            },
+            "mute_209_tail": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "When True on 209-frame singlepass clips, fades and silences native audio "
+                    "from mute_209_tail_sec (default 4.1s) to clip end per Spark empirical policy."
+                ),
+            },
+            "mute_209_tail_sec": {
+                "type": "number",
+                "default": 4.1,
+                "description": "Start timestamp (seconds) for 209-frame native audio tail mute.",
             },
             "output_path": {"type": "string", "description": "Destination MP4 path"},
             "seed": {
                 "type": "integer",
                 "description": "Noise seed. Omitted → a random seed is drawn and returned.",
             },
-            "width": {"type": "integer", "default": 1024},
-            "height": {"type": "integer", "default": 576},
-            "length": {"type": "integer", "default": FRAMES},
             "ensure_picture_token": {"type": "boolean", "default": True},
             "timeout_seconds": {"type": "integer", "default": 3600},
             "resume_prompt_id": {
@@ -212,14 +299,17 @@ class MinimaxH3LocalVideo(BaseTool):
         "type": "object",
         "properties": {
             "output": {"type": "string"},
+            "recipe": {"type": "string"},
             "width": {"type": "integer"},
             "height": {"type": "integer"},
             "num_frames": {"type": "integer"},
+            "frame_tier": {"type": "string"},
             "fps": {"type": "number"},
             "duration_seconds": {"type": "number"},
             "native_audio": {"type": "boolean"},
             "seed": {"type": "integer"},
             "model": {"type": "string"},
+            "prompt_cjk_lint": {"type": "object"},
             "workflow_provenance": {"type": "object"},
         },
     }
@@ -229,12 +319,25 @@ class MinimaxH3LocalVideo(BaseTool):
     )
     retry_policy = RetryPolicy(max_retries=0)
     idempotency_key_fields = [
-        "prompt", "reference_image_path", "seed", "width", "height", "length",
-        "ensure_picture_token", "workflow_path",
+        "prompt",
+        "recipe",
+        "reference_image_path",
+        "reference_image_paths",
+        "reference_video_path",
+        "reference_video_paths",
+        "seed",
+        "aspect_ratio",
+        "width",
+        "height",
+        "length",
+        "duration",
+        "mute_209_tail",
+        "ensure_picture_token",
+        "workflow_path",
     ]
     side_effects = ["writes an MP4 to output_path", "runs GPU work on the ComfyUI host"]
     user_visible_verification = [
-        "Play the clip: confirm the motion follows the prompt and the audio belongs to the scene",
+        "Play the clip: confirm motion follows the prompt and native audio has no tail artifacts",
     ]
 
     def __init__(self) -> None:
@@ -256,11 +359,13 @@ class MinimaxH3LocalVideo(BaseTool):
 
     def get_status(self) -> ToolStatus:
         if not self._client.is_available():
+            if self._client.supervisor_reachable():
+                return ToolStatus.AVAILABLE
             return ToolStatus.UNAVAILABLE
         _, missing_models = self._client.check_models(_REQUIRED_MODELS)
         if missing_models:
             return ToolStatus.DEGRADED
-        _, missing_nodes = self._client.check_nodes(_REQUIRED_NODES)
+        _, missing_nodes = self._client.check_nodes(_REQUIRED_NODES_BASE)
         if missing_nodes:
             return ToolStatus.DEGRADED
         return ToolStatus.AVAILABLE
@@ -283,21 +388,23 @@ class MinimaxH3LocalVideo(BaseTool):
         info["setup_offer"] = self.setup_offer
         info["bundled_model_stack"] = BUNDLED_MODEL_STACKS[_STACK_KEY]
         info["operation_statuses"] = self.operation_statuses()
+        info["valid_frame_counts"] = list(VALID_H3_FRAMES)
         return info
 
     def check_dependencies(self) -> None:
         if not shutil.which("ffprobe"):
             raise RuntimeError("ffprobe is required to verify generated video")
-        if not self._client.is_available():
+        if not self._client.is_available() and not self._client.supervisor_reachable():
             raise RuntimeError(self._client.unavailable_reason())
 
-    def missing_models(self) -> dict[str, Any]:
+    def missing_models(self, stack_key: str = _STACK_KEY) -> dict[str, Any]:
         """Structured setup payload for absent H3 weights."""
-        _, missing = self._client.check_models(_REQUIRED_MODELS)
+        req = _REQUIRED_MODELS_OMNIREF if stack_key == _OMNIREF_STACK_KEY else _REQUIRED_MODELS
+        _, missing = self._client.check_models(req)
         return missing_models_payload(
             missing,
-            workflow_key=_STACK_KEY,
-            workflow_name=_BUNDLED.name,
+            workflow_key=stack_key,
+            workflow_name=_WORKFLOW_MAP["ref2va-209"].name,
             operation="reference_to_video",
         )
 
@@ -305,12 +412,24 @@ class MinimaxH3LocalVideo(BaseTool):
         return 0.0
 
     def estimate_runtime(self, inputs: dict[str, Any]) -> float:
-        # Measured ~197s for 209 frames on a GB10 box; leave room for a cold load.
-        return 240.0
+        length = int(inputs.get("length") or 124)
+        return round(max(45.0, length * 1.15), 1)
 
     # ------------------------------------------------------------------
-    # Execution
+    # Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _collect_paths(single_key: str, list_key: str, inputs: dict[str, Any]) -> list[str]:
+        list_val = inputs.get(list_key)
+        if isinstance(list_val, list) and list_val:
+            out = [str(item).strip() for item in list_val if str(item or "").strip()]
+            single_val = str(inputs.get(single_key) or "").strip()
+            if single_val and single_val not in out:
+                out.insert(0, single_val)
+            return out
+        single_val = str(inputs.get(single_key) or "").strip()
+        return [single_val] if single_val else []
 
     @staticmethod
     def _find_node_by_class(workflow: dict[str, Any], preferred_id: str, class_type: str) -> str | None:
@@ -324,6 +443,163 @@ class MinimaxH3LocalVideo(BaseTool):
             if isinstance(node, dict) and node.get("class_type") == class_type
         ]
         return matches[0] if len(matches) == 1 else None
+
+    def _resolve_geometry_and_frames(
+        self, inputs: dict[str, Any], recipe_req: str, num_images: int, num_videos: int
+    ) -> tuple[int, int, int, str | None]:
+        """Return ``(width, height, length, error_msg)``."""
+        raw_ratio = inputs.get("aspect_ratio")
+        if raw_ratio is not None and str(raw_ratio) not in GEOMETRIES:
+            return (
+                0,
+                0,
+                0,
+                f"unsupported aspect_ratio={raw_ratio!r}; local H3 supports '16:9' (1024x576) or '9:16' (576x1024).",
+            )
+
+        if "width" in inputs or "height" in inputs:
+            default_pair = GEOMETRIES.get(str(raw_ratio or "16:9"), GEOMETRY)
+            w = int(inputs.get("width", default_pair[0]))
+            h = int(inputs.get("height", default_pair[1]))
+        elif recipe_req == "sol-attn-portrait-124":
+            w, h = GEOMETRIES["9:16"]
+        elif recipe_req in {"ref2va-209", "omniref-vsa-124"}:
+            w, h = GEOMETRIES["16:9"]
+        else:
+            w, h = GEOMETRIES[str(raw_ratio or "16:9")]
+
+        if (w, h) not in set(GEOMETRIES.values()):
+            return (
+                0,
+                0,
+                0,
+                f"local H3 geometry must be 1024x576 (16:9) or 576x1024 (9:16); got {w}x{h}.",
+            )
+        if raw_ratio is not None and GEOMETRIES[str(raw_ratio)] != (w, h):
+            return (
+                0,
+                0,
+                0,
+                f"aspect_ratio={raw_ratio!r} conflicts with width/height {w}x{h}.",
+            )
+
+        # Resolve frame length
+        raw_dur = inputs.get("duration")
+        if "length" in inputs and inputs["length"] is not None:
+            length = int(inputs["length"])
+            if h3_frame_tier(length) is None:
+                try:
+                    hint = snap_duration_to_h3_frames(length / FPS)["recommended_frames"]
+                    suggestion = f" Nearest covering grid point: {hint} frames ({hint / FPS:.3f}s)."
+                except ValueError:
+                    suggestion = " Exceeds 362-frame single-shot ceiling."
+                return (
+                    0,
+                    0,
+                    0,
+                    f"length={length} is off H3's 5 + 17k frame grid (22..362 step 17).{suggestion}",
+                )
+            if raw_dur is not None and str(raw_dur).strip() != "":
+                dur_f = float(raw_dur)
+                if abs(dur_f - (length / FPS)) > 0.6:
+                    return (
+                        0,
+                        0,
+                        0,
+                        f"duration={raw_dur!r}s conflicts with explicit length={length} ({length / FPS:.3f}s).",
+                    )
+        elif raw_dur is not None and str(raw_dur).strip() != "":
+            try:
+                dur_f = float(raw_dur)
+                snapped = snap_duration_to_h3_frames(dur_f)
+            except (TypeError, ValueError) as exc:
+                return 0, 0, 0, str(exc)
+            if recipe_req == "ref2va-209" and abs(dur_f - DURATION_SEC) > 0.5:
+                return (
+                    0,
+                    0,
+                    0,
+                    f"recipe 'ref2va-209' is fixed at 209 frames ({DURATION_SEC:.3f}s); "
+                    f"got duration={raw_dur!r}. Use recipe='auto' or 'multi-ref-turbo' for {snapped['recommended_frames']} frames.",
+                )
+            if recipe_req in {"sol-attn-portrait-124", "omniref-vsa-124"} and abs(dur_f - (124 / FPS)) > 0.5:
+                return (
+                    0,
+                    0,
+                    0,
+                    f"recipe {recipe_req!r} is fixed at 124 frames ({124 / FPS:.3f}s); got duration={raw_dur!r}.",
+                )
+            length = int(snapped["recommended_frames"])
+        else:
+            if recipe_req in {"sol-attn-portrait-124", "omniref-vsa-124"}:
+                length = 124
+            elif recipe_req == "ref2va-209":
+                length = 209
+            elif (w, h) == GEOMETRIES["9:16"] or num_images > 1 or num_videos > 0 or int(inputs.get("visible_actors") or 0) >= 2:
+                length = 124
+            else:
+                length = 209
+
+        # Enforce recipe-specific invariants when explicitly requested
+        if recipe_req == "ref2va-209":
+            if (w, h) != GEOMETRIES["16:9"] or length != 209 or num_images > 1 or num_videos > 0:
+                return (
+                    0,
+                    0,
+                    0,
+                    f"recipe 'ref2va-209' requires 1024x576, 209 frames, 1 image, 0 videos; "
+                    f"got {w}x{h}, {length} frames, {num_images} image(s), {num_videos} video(s).",
+                )
+        elif recipe_req == "sol-attn-portrait-124":
+            if (w, h) != GEOMETRIES["9:16"] or length != 124 or num_images > 1 or num_videos > 0:
+                return (
+                    0,
+                    0,
+                    0,
+                    f"recipe 'sol-attn-portrait-124' requires 576x1024, 124 frames, 1 image, 0 videos; "
+                    f"got {w}x{h}, {length} frames, {num_images} image(s), {num_videos} video(s).",
+                )
+        elif recipe_req == "omniref-vsa-124":
+            if (w, h) != GEOMETRIES["16:9"] or length != 124 or num_images > 1 or num_videos > 0:
+                return (
+                    0,
+                    0,
+                    0,
+                    f"recipe 'omniref-vsa-124' requires 1024x576, 124 frames, 1 image, 0 videos; "
+                    f"got {w}x{h}, {length} frames, {num_images} image(s), {num_videos} video(s).",
+                )
+
+        return w, h, length, None
+
+    def _select_recipe(
+        self,
+        recipe_req: str,
+        width: int,
+        height: int,
+        length: int,
+        num_images: int,
+        num_videos: int,
+        visible_actors: int,
+    ) -> str:
+        if recipe_req != "auto":
+            return recipe_req
+        if num_images == 1 and num_videos == 0:
+            if (width, height) == GEOMETRIES["9:16"] and length == 124:
+                _, missing_sparse = self._client.check_nodes(("BlockSparseAttention",))
+                if not missing_sparse:
+                    return "sol-attn-portrait-124"
+            if (width, height) == GEOMETRIES["16:9"] and length == 124 and visible_actors >= 2:
+                _, missing_omni = self._client.check_models(_REQUIRED_MODELS_OMNIREF)
+                _, missing_sparse = self._client.check_nodes(("BlockSparseAttention",))
+                if not missing_omni and not missing_sparse:
+                    return "omniref-vsa-124"
+            if (width, height) == GEOMETRIES["16:9"] and length == 209:
+                return "ref2va-209"
+        return "multi-ref-turbo"
+
+    # ------------------------------------------------------------------
+    # Execution
+    # ------------------------------------------------------------------
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
         started = time.time()
@@ -343,112 +619,127 @@ class MinimaxH3LocalVideo(BaseTool):
                 ),
             )
 
-        # Recipe is fixed; refuse rather than coerce, including selector-level hints.
-        aspect_ratio = inputs.get("aspect_ratio")
-        if aspect_ratio is not None and str(aspect_ratio) != "16:9":
+        image_refs = self._collect_paths("reference_image_path", "reference_image_paths", inputs)
+        video_refs = self._collect_paths("reference_video_path", "reference_video_paths", inputs)
+        if len(image_refs) > 9:
             return ToolResult(
                 success=False,
-                error=(
-                    f"the bundled H3 ref2va recipe is fixed at 16:9 "
-                    f"({GEOMETRY[0]}x{GEOMETRY[1]}); got aspect_ratio={aspect_ratio!r}. "
-                    "Crop in edit or explicitly select a cloud provider for non-16:9."
-                ),
+                error=f"local H3 accepts at most 9 reference images; got {len(image_refs)}.",
             )
-
-        raw_duration = inputs.get("duration")
-        if raw_duration is not None and str(raw_duration).strip() != "":
-            try:
-                dur_val = float(raw_duration)
-            except (TypeError, ValueError):
-                return ToolResult(success=False, error=f"invalid duration: {raw_duration!r}")
-            if abs(dur_val - DURATION_SEC) > 0.5:
-                return ToolResult(
-                    success=False,
-                    error=(
-                        f"the bundled H3 ref2va recipe is fixed at {FRAMES} frames "
-                        f"({DURATION_SEC:.3f}s); got duration={raw_duration!r}. "
-                        "Omit duration to shoot 209 frames and trim in the edit stage."
-                    ),
-                )
-
-        width = int(inputs.get("width", GEOMETRY[0]))
-        height = int(inputs.get("height", GEOMETRY[1]))
-        length = int(inputs.get("length", FRAMES))
-        if (width, height) != GEOMETRY:
+        if len(video_refs) > 3:
             return ToolResult(
                 success=False,
-                error=(
-                    f"the bundled H3 ref2va recipe is fixed at "
-                    f"{GEOMETRY[0]}x{GEOMETRY[1]}; got {width}x{height}. "
-                    "Crop in edit instead of regenerating at another geometry."
-                ),
-            )
-        if length != FRAMES:
-            return ToolResult(
-                success=False,
-                error=(
-                    f"the bundled H3 ref2va recipe is fixed at {FRAMES} frames "
-                    f"({DURATION_SEC:.3f}s); got {length}. Trim frames in the edit stage."
-                ),
+                error=f"local H3 accepts at most 3 motion reference videos; got {len(video_refs)}.",
             )
 
-        reference = inputs.get("reference_image_path")
-        ref_list = inputs.get("reference_image_paths")
-        if not reference and isinstance(ref_list, list):
-            if len(ref_list) > 1:
-                return ToolResult(
-                    success=False,
-                    error=(
-                        f"the bundled H3 ref2va recipe accepts exactly 1 reference image; "
-                        f"got {len(ref_list)} in reference_image_paths."
-                    ),
-                )
-            if len(ref_list) == 1:
-                reference = ref_list[0]
+        recipe_req = str(inputs.get("recipe") or "auto")
+        width, height, length, geom_err = self._resolve_geometry_and_frames(
+            inputs, recipe_req, len(image_refs), len(video_refs)
+        )
+        if geom_err:
+            return ToolResult(success=False, error=geom_err)
 
-        ref_path: Path | None = None
+        ref_image_paths: list[Path] = []
+        ref_video_paths: list[Path] = []
         if not resume_id:
-            if not reference:
+            if not image_refs:
                 return ToolResult(
                     success=False,
                     error=(
-                        "reference_image_path is required — the ref2va graph conditions on one "
-                        "still. Generate one with minimax_h3_local_image (or image_selector) first."
+                        "reference_image_path (or reference_image_paths) is required — "
+                        "H3 ref2va conditions on at least one still. Generate one with "
+                        "minimax_h3_local_image (or image_selector) first."
                     ),
                 )
-            ref_path = Path(str(reference))
-            if not ref_path.is_file():
-                return ToolResult(success=False, error=f"reference image not found: {ref_path}")
-        elif reference:
-            ref_path = Path(str(reference))
+            for raw_p in image_refs:
+                p = Path(raw_p)
+                if not p.is_file():
+                    return ToolResult(success=False, error=f"reference image not found: {p}")
+                ref_image_paths.append(p)
+            for raw_v in video_refs:
+                vp = Path(raw_v)
+                if not vp.is_file():
+                    return ToolResult(success=False, error=f"reference video not found: {vp}")
+                ref_video_paths.append(vp)
+        else:
+            ref_image_paths = [Path(p) for p in image_refs]
+            ref_video_paths = [Path(v) for v in video_refs]
 
-        if not self._client.is_available():
+        final_prompt = prompt
+        augmented = False
+        if final_prompt and ref_image_paths:
+            if inputs.get("ensure_picture_token", True) and "<Picture" not in final_prompt:
+                pic_tags = " ".join(f"<Picture {i + 1}>" for i in range(len(ref_image_paths)))
+                final_prompt = f"{pic_tags} {final_prompt}"
+                augmented = True
+            label_check = check_h3_reference_labels(
+                final_prompt,
+                num_images=len(ref_image_paths),
+                num_videos=len(ref_video_paths),
+            )
+            if not label_check["valid"]:
+                return ToolResult(
+                    success=False,
+                    error="reference tag mismatch: " + "; ".join(label_check["errors"]),
+                    data={"reference_labels": label_check},
+                )
+        else:
+            label_check = {"valid": True, "errors": [], "warnings": []}
+
+        cjk_report = lint_h3_prompt_cjk(final_prompt) if final_prompt else {}
+
+        try:
+            ready = self._client.ensure_running()
+        except ComfyUIError as exc:
+            return ToolResult(success=False, error=str(exc), data={"setup_offer": COMFYUI_SETUP_OFFER})
+        if not ready:
             return ToolResult(
                 success=False,
                 error=self._client.unavailable_reason(),
                 data={"setup_offer": COMFYUI_SETUP_OFFER},
             )
 
+        selected_recipe = self._select_recipe(
+            recipe_req,
+            width,
+            height,
+            length,
+            len(ref_image_paths),
+            len(ref_video_paths),
+            int(inputs.get("visible_actors") or 0),
+        )
+        active_stack_key = (
+            _OMNIREF_STACK_KEY if selected_recipe == "omniref-vsa-124" else _STACK_KEY
+        )
+        required_models = (
+            _REQUIRED_MODELS_OMNIREF if active_stack_key == _OMNIREF_STACK_KEY else _REQUIRED_MODELS
+        )
+        required_nodes = list(_REQUIRED_NODES_BASE)
+        if selected_recipe in {"sol-attn-portrait-124", "omniref-vsa-124"}:
+            required_nodes.append("BlockSparseAttention")
+        if ref_video_paths:
+            required_nodes.extend(["LoadVideo", "GetVideoComponents"])
+
         if not resume_id:
-            _, missing = self._client.check_models(_REQUIRED_MODELS)
+            _, missing = self._client.check_models(required_models)
             if missing:
-                payload = self.missing_models()
+                payload = self.missing_models(active_stack_key)
                 return ToolResult(
                     success=False,
                     data=payload,
                     error=(
-                        "ComfyUI is running but the H3 ref2va weights are missing: "
+                        f"ComfyUI is running but weights for {selected_recipe} are missing: "
                         f"{', '.join(missing)}. See data.missing_models for destinations."
                     ),
                 )
-            _, missing_nodes = self._client.check_nodes(_REQUIRED_NODES)
+            _, missing_nodes = self._client.check_nodes(required_nodes)
             if missing_nodes:
                 return ToolResult(
                     success=False,
                     data={"missing_nodes": missing_nodes, "setup_offer": COMFYUI_SETUP_OFFER},
                     error=(
-                        "ComfyUI is running but missing required MiniMax H3 nodes: "
-                        f"{', '.join(missing_nodes)}. Update ComfyUI to a build with MiniMax H3 support."
+                        f"ComfyUI is running but missing required nodes for {selected_recipe}: "
+                        f"{', '.join(missing_nodes)}."
                     ),
                 )
 
@@ -460,14 +751,12 @@ class MinimaxH3LocalVideo(BaseTool):
         output_path = Path(inputs.get("output_path") or f"h3_local_video_{seed}.mp4")
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        final_prompt = prompt
-        augmented = False
-        if final_prompt and inputs.get("ensure_picture_token", True) and "<Picture" not in final_prompt:
-            final_prompt = f"<Picture 1> {final_prompt}"
-            augmented = True
-
         workflow_path = inputs.get("workflow_path")
-        workflow_file = Path(str(workflow_path)) if workflow_path else _BUNDLED
+        workflow_file = (
+            Path(str(workflow_path))
+            if workflow_path
+            else _WORKFLOW_MAP[selected_recipe]
+        )
         try:
             template = ComfyUIClient.load_workflow(workflow_file)
         except OSError as exc:
@@ -485,27 +774,14 @@ class MinimaxH3LocalVideo(BaseTool):
             else:
                 node_prompt = self._find_node_by_class(template, _NODE_PROMPT, "MiniMaxH3ReferenceToVideo")
                 node_seed = self._find_node_by_class(template, _NODE_SEED, "RandomNoise")
-                node_image = self._find_node_by_class(template, _NODE_IMAGE, "LoadImage")
-                missing_slots = [
-                    label
-                    for label, nid in (
-                        ("MiniMaxH3ReferenceToVideo", node_prompt),
-                        ("RandomNoise", node_seed),
-                        ("LoadImage", node_image),
-                    )
-                    if not nid
-                ]
-                if missing_slots:
+                if not node_prompt or not node_seed:
                     return ToolResult(
                         success=False,
                         error=(
-                            f"workflow {workflow_file.name} does not expose a unique "
-                            f"{', '.join(missing_slots)} node to inject prompt/seed/reference image."
+                            f"workflow {workflow_file.name} must expose MiniMaxH3ReferenceToVideo "
+                            "and RandomNoise nodes."
                         ),
                     )
-                assert ref_path is not None
-                assert node_prompt and node_seed and node_image
-                image_name = self._client.upload_image(ref_path, ref_path.name)
                 workflow = ComfyUIClient.patch_workflow(
                     template,
                     {
@@ -516,9 +792,33 @@ class MinimaxH3LocalVideo(BaseTool):
                             "length": length,
                         },
                         node_seed: {"noise_seed": seed},
-                        node_image: {"image": image_name},
                     },
                 )
+                # Remove default placeholder LoadImage/LoadVideo slots before wiring actual refs
+                cond_inputs = workflow[node_prompt]["inputs"]
+                for k in list(cond_inputs.keys()):
+                    if k.startswith("ref_images.") or k.startswith("ref_videos."):
+                        cond_inputs.pop(k, None)
+                for stale_id in ("r2_18", "h3_ref_image_0", "h3_ref_video_0", "h3_ref_video_0_components"):
+                    workflow.pop(stale_id, None)
+
+                for i, img_p in enumerate(ref_image_paths):
+                    up_img = self._client.upload_image(img_p, f"om_h3vid_img{i}_{img_p.name}")
+                    nid = "r2_18" if i == 0 else f"h3_ref_image_{i}"
+                    workflow[nid] = {"class_type": "LoadImage", "inputs": {"image": up_img}}
+                    cond_inputs[f"ref_images.ref_image_{i}"] = [nid, 0]
+
+                for j, vid_p in enumerate(ref_video_paths):
+                    up_vid = self._client.upload_video(vid_p, f"om_h3vid_vid{j}_{vid_p.name}")
+                    vid_nid = f"h3_ref_video_{j}"
+                    comp_nid = f"h3_ref_video_{j}_components"
+                    workflow[vid_nid] = {"class_type": "LoadVideo", "inputs": {"file": up_vid}}
+                    workflow[comp_nid] = {
+                        "class_type": "GetVideoComponents",
+                        "inputs": {"video": [vid_nid, 0]},
+                    }
+                    cond_inputs[f"ref_videos.ref_video_{j}"] = [comp_nid, 0]
+
             paths = self._client.generate(
                 workflow,
                 output_node=output_node,
@@ -546,8 +846,15 @@ class MinimaxH3LocalVideo(BaseTool):
         if not paths:
             return ToolResult(success=False, error="ComfyUI returned no artifact")
 
+        tail_muted_at: float | None = None
+        if bool(inputs.get("mute_209_tail", False)) and length == 209:
+            mute_at = float(inputs.get("mute_209_tail_sec", 4.1))
+            if self._mute_audio_tail_inplace(paths[0], mute_at):
+                tail_muted_at = mute_at
+
+        expected_dur = length / FPS
         facts = probe_output(paths[0])
-        problems = self._verify(facts)
+        problems = self._verify(facts, expected_geom=(width, height), expected_dur=expected_dur)
         if problems:
             return ToolResult(
                 success=False,
@@ -556,29 +863,66 @@ class MinimaxH3LocalVideo(BaseTool):
                 artifacts=[str(p) for p in paths],
             )
 
-        stack = model_stack(_STACK_KEY, inputs)
+        tier = h3_frame_tier(length) or "custom"
+        advisories: list[str] = list(label_check.get("warnings") or [])
+        if tier == "measured-short":
+            advisories.append(
+                f"measured-short tier ({length}f / {expected_dur:.3f}s < 124f trained floor): "
+                "ensure all beat actions close inside this short container."
+            )
+        if length == 209 and tail_muted_at is None:
+            advisories.append(
+                "209-frame singlepass note: native audio after ~4.1s often degrades; "
+                "pass mute_209_tail=True or replace/bed in edit."
+            )
+        if cjk_report.get("cjk_chars_outside_dialogue", 0) > 0:
+            advisories.append(
+                f"prompt contains {cjk_report['cjk_chars_outside_dialogue']} CJK character(s) "
+                "outside <d>...</d> dialogue tags; English structure fields yield higher sharpness."
+            )
+
+        stack = model_stack(active_stack_key, inputs)
+        model_label = (
+            "MiniMax FastH3 OmniRef 8-step INT8 + Turbo4 + VSA (local open weights)"
+            if selected_recipe == "omniref-vsa-124"
+            else "MiniMax H3 ref2va (local open weights, INT8 + 4-step turbo LoRA)"
+        )
         result_data: dict[str, Any] = {
             "provider": "comfyui",
-            "model": "MiniMax H3 ref2va (local open weights, INT8 + 4-step turbo LoRA)",
+            "model": model_label,
+            "recipe": selected_recipe,
             "prompt": final_prompt,
             "prompt_augmented": augmented,
-            "operation": "reference_to_video",
+            "operation": str(inputs.get("operation") or "reference_to_video"),
             "output": str(paths[0]),
             "format": "mp4",
             "width": facts.get("video_width", width),
             "height": facts.get("video_height", height),
-            "num_frames": FRAMES,
+            "num_frames": length,
+            "frame_tier": tier,
             "seed": seed,
             "fps": FPS,
-            "duration_seconds": round(float(facts.get("duration_seconds", DURATION_SEC)), 4),
+            "duration_seconds": round(float(facts.get("duration_seconds", expected_dur)), 4),
             "native_audio": self._has_audio_stream(paths[0]),
-            "reference_image": str(ref_path) if ref_path else None,
+            "tail_audio_muted_after_sec": tail_muted_at,
+            "reference_image": str(ref_image_paths[0]) if ref_image_paths else None,
+            "reference_images": [str(p) for p in ref_image_paths],
+            "reference_videos": [str(v) for v in ref_video_paths],
+            "reference_labels": label_check,
+            "prompt_cjk_lint": cjk_report,
+            "advisories": advisories,
             "workflow_provenance": {
+                "recipe": selected_recipe,
                 "workflow": workflow_file.name,
                 "workflow_hash": workflow_hash(workflow),
                 "output_node": output_node,
                 "model_stack": stack,
-                "sampling": {"steps": 4, "lora": "ref2v_turbo_4step_v0.1", "shift_video": 12, "shift_audio": 3},
+                "sampling": {
+                    "steps": 4,
+                    "lora": "ref2v_turbo_4step_v0.1",
+                    "shift_video": 12,
+                    "shift_audio": 3,
+                },
                 "seed": seed,
             },
             "timing": dict(getattr(self._client, "last_timing", None) or {}),
@@ -591,24 +935,59 @@ class MinimaxH3LocalVideo(BaseTool):
             cost_usd=0.0,
             duration_seconds=round(time.time() - started, 2),
             seed=seed,
-            model=result_data["model"],
+            model=model_label,
         )
 
     # ------------------------------------------------------------------
-    # Verification
+    # Verification & Post-hooks
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _verify(facts: dict[str, Any]) -> list[str]:
+    def _verify(
+        facts: dict[str, Any],
+        *,
+        expected_geom: tuple[int, int] = GEOMETRY,
+        expected_dur: float = DURATION_SEC,
+    ) -> list[str]:
         problems: list[str] = []
         w = facts.get("video_width")
         h = facts.get("video_height")
-        if (w, h) and (w, h) != GEOMETRY:
-            problems.append(f"geometry {w}x{h} != {GEOMETRY[0]}x{GEOMETRY[1]}")
+        if (w, h) and (w, h) != expected_geom:
+            problems.append(f"geometry {w}x{h} != {expected_geom[0]}x{expected_geom[1]}")
         duration = facts.get("duration_seconds")
-        if duration is not None and abs(float(duration) - DURATION_SEC) > 0.2:
-            problems.append(f"duration {duration:.3f}s != expected {DURATION_SEC:.3f}s")
+        if duration is not None and abs(float(duration) - expected_dur) > 0.25:
+            problems.append(f"duration {duration:.3f}s != expected {expected_dur:.3f}s")
         return problems
+
+    @staticmethod
+    def _mute_audio_tail_inplace(path: Path, mute_at_sec: float) -> bool:
+        if not shutil.which("ffmpeg") or not path.is_file():
+            return False
+        fade_start = max(0.0, mute_at_sec - 0.08)
+        af = (
+            f"afade=t=out:st={fade_start:.3f}:d=0.08,"
+            f"volume=enable='gte(t,{mute_at_sec:.3f})':volume=0"
+        )
+        with tempfile.NamedTemporaryFile(suffix=".mp4", dir=str(path.parent), delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-i", str(path),
+                    "-c:v", "copy", "-af", af, "-c:a", "aac", "-b:a", "192k", str(tmp_path),
+                ],
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                tmp_path.replace(path)
+                return True
+            tmp_path.unlink(missing_ok=True)
+            return False
+        except Exception:  # noqa: BLE001
+            tmp_path.unlink(missing_ok=True)
+            return False
 
     @staticmethod
     def _has_audio_stream(path: Path) -> bool:

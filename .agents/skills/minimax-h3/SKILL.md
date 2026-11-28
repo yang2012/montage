@@ -1,75 +1,112 @@
 ---
 name: minimax-h3
 description: |
-  Generate MiniMax H3 (Hailuo 3.0) video through the official MiniMax v2 API, fal.ai, Runway, ComfyUI Partner Nodes, or local open weights in ComfyUI. Use for 4-15 second 2K clips, first/last-frame animation, and image/video/audio reference-conditioned video.
+  Generate MiniMax H3 (Hailuo 3.0) video and H3-Image stills/edits through the official MiniMax v2 API, fal.ai, Runway, ComfyUI Partner Nodes, or local open weights in ComfyUI. Covers the 4 local DGX Spark video recipes, H3-Image 1-16 reference editing, the 6-section Ref2VA identity prompt contract, 5 + 17k frame grid, 209-frame tail audio policy, audio-edge seam stitching, and H3 Community License compliance.
 ---
 
-# MiniMax H3
+# MiniMax H3 & H3-Image Production Guide
 
-MiniMax H3 is the Hailuo 3.0 family. The first-party API identifier is
-`MiniMax-H3`; fal.ai exposes the family as `hailuo-03`, and Runway uses
-`hailuo3`. Do not substitute one provider's identifier into another API.
+MiniMax H3 is the Hailuo 3.0 family. Provider model identifiers differ and must not be mixed across APIs:
+- MiniMax direct v2 API (`minimax_video`): `MiniMax-H3`
+- fal.ai (`minimax_fal_video`): `hailuo-03`
+- Runway (`runway_video`): `hailuo3`
+- ComfyUI Partner Nodes (`comfyui_video`): `model_family: "minimax_h3_api"`
+- Dedicated local open-weight tools: `minimax_h3_local_image` + `minimax_h3_local_video`
 
-## Choose a route
+---
 
-| Route | Tool call | Execution |
-|-------|-----------|-----------|
-| MiniMax direct | `minimax_video`, `model: "MiniMax-H3"` | Hosted first-party v2 API; global or mainland-China region |
-| fal.ai | `minimax_fal_video` | Hosted gateway; T2V, I2V, reference-to-video |
-| Runway | `runway_video`, `model: "hailuo3"` | Hosted; 768P or 2K, 5–15 seconds |
-| ComfyUI Partner Node | `comfyui_video`, `model_family: "minimax_h3_api"` | Hosted and billed in Comfy credits |
-| ComfyUI open weights | `comfyui_video`, `model_family: "minimax_h3_local"` | Local GPU with official workflow and model stack |
+## 1. Local Open-Weight Route (`minimax_h3_local_image` & `minimax_h3_local_video`)
 
-For local ComfyUI, export the official workflow in API format and pass
-`workflow_json` or `workflow_path` plus `output_node`. OpenMontage reports the
-required diffusion model, Qwen3-VL text encoder, video VAE, and audio VAE; it
-does not silently download large weights.
+Configure `.env` to route `image_selector` and `video_selector` to the local ComfyUI/DGX Spark stack:
+- `COMFYUI_IMAGE_SERVER_URL` (e.g. `http://10.10.10.2:8197`, resident `h3image-image.service`)
+- `COMFYUI_VIDEO_SERVER_URL` (e.g. `http://10.10.10.2:8188`, `comfyui.service`)
+- `COMFYUI_SUPERVISOR_URL` (e.g. `http://10.10.10.2:8300` — automatically wakes sleeping systemd ComfyUI executors via `POST /ensure` before submission)
+- `IMAGE_GEN_LOCAL_MODEL=minimax-h3-local` and `VIDEO_GEN_LOCAL_MODEL=minimax-h3-local`
 
-### Dedicated local tools (bundled recipe, reference-conditioned)
+### H3-Image (`minimax_h3_local_image`) — Text-to-Image & 1–16 Reference Editing
 
-Two tools ship the open-weight graphs as a first-class local path, so the common
-cases do not need a hand-exported workflow:
+- Supports both text-to-image (`t2i`, 6 steps, CFG 1) and multi-reference editing (`edit`, 1–16 reference images via `image_path` or `image_paths`).
+- Reference images map 1-indexed in prompt order to `<Picture 1>` … `<Picture 16>` (`MiniMaxH3ImageConditioning` V3 dotted autogrow `images.image_1` … `images.image_N`).
+- **De-contextualized character anchors**: When generating character reference sheets for downstream `Ref2VA` shots, use neutral daylight studio backdrops without scene props or dramatic colored lighting so environment colors do not bleed into shots.
 
-| Tool | Recipe | Inputs it handles for you |
-|------|--------|---------------------------|
-| `minimax_h3_local_image` | H3-Image t2i, 6 steps, CFG 1 | full prompt (no enhancer runs locally) |
-| `minimax_h3_local_video` | H3 ref2va, 209 frames, 1024x576, 24fps, native audio | **uploads the reference image**, injects prompt + seed, `<Picture 1>` handling |
+```python
+minimax_h3_local_image.execute({
+    "prompt": "Keep the protagonist's face and trench coat from <Picture 1>, standing inside the rain-lit dock warehouse from <Picture 2>, 35mm medium shot.",
+    "image_paths": [
+        "projects/demo/assets/anchors/chenye_neutral.png",
+        "projects/demo/assets/anchors/warehouse_plate.png",
+    ],
+    "aspect_ratio": "16:9",
+    "seed": 1024,
+    "output_path": "projects/demo/assets/keyframes/sc02_kf01.png",
+})
+```
 
-Use these when the request is "one still, then a shot from it". Reach for
-`comfyui_video` with `model_family: "minimax_h3_local"` plus a custom
-`workflow_path`/`output_node` only when you need a different graph: its generic
-custom-workflow path does not inject prompts, seeds, or reference images, and it
-cannot upload a local file for a `LoadImage` node.
+### Local H3 Video Recipes (`minimax_h3_local_video`)
 
-Recipe facts are fixed, not knobs — 8.708s per shot, landscape `16:9` (`1024x576`)
-only, one reference image, no audio reference. Ask for another geometry,
-`aspect_ratio`, or `duration`/`length` and the tool fails fast instead of
-resampling. Shoot the full 209 frames and cut what you need in the edit stage.
-Record the returned `seed`, `workflow_hash` and the reference still, because
-that triplet plus the prompt is the reproducibility contract. Point
-`COMFYUI_SERVER_URL` (or `COMFYUI_VIDEO_SERVER_URL` /
-`COMFYUI_IMAGE_SERVER_URL`) at the host; set `VIDEO_GEN_LOCAL_MODEL=minimax-h3-local`
-and `IMAGE_GEN_LOCAL_MODEL=minimax-h3-local` to make `video_selector` (when
-`reference_image_path` is supplied) and `image_selector` default to the bundled
-local H3 tools. `get_status()` stays `degraded` while any weight or required
-node in the stack is missing.
+| Recipe (`recipe`) | Geometry | Frames @ 24fps | Conditioning | When `recipe="auto"` selects it |
+|---|---|---|---|---|
+| `ref2va-209` | `1024x576` (`16:9`) | `209` (`8.708s`) | 1 image (`<Picture 1>`) | Default single-ref landscape shot with no custom frame length |
+| `sol-attn-portrait-124` | `576x1024` (`9:16`) | `124` (`5.167s`) | 1 image (`<Picture 1>`) | Single-ref `9:16` portrait shot at 124 frames (`BlockSparseAttention(selection="sol-attn")`, ~1.7x faster) |
+| `omniref-vsa-124` | `1024x576` (`16:9`) | `124` (`5.167s`) | 1–9 images + 0–3 videos | Multi-actor (`visible_actors >= 2`) 16:9 124f shot when FastH3 OmniRef 8-step INT8 + VSA is installed |
+| `multi-ref-turbo` | `1024x576` or `576x1024` | `22..362` (`5 + 17k`) | 1–9 images (`<Picture 1..9>`) + 0–3 motion videos (`<Video 1..3>`) | Multi-image/video refs or any non-209/non-124 grid duration |
 
-## Operations and prompting
+```python
+minimax_h3_local_video.execute({
+    "prompt": "Medium tracking shot. <Picture 1> turns toward the metal door as rain drums on the skylight; <d>[Chinese] 别开灯，他们在外面。</d>",
+    "recipe": "auto",
+    "reference_image_paths": ["projects/demo/assets/keyframes/sc02_kf01.png"],
+    "aspect_ratio": "16:9",
+    "length": 124,
+    "seed": 202601,
+    "output_path": "projects/demo/assets/clips/sc02_sh01.mp4",
+})
+```
 
-- Text-to-video: concrete ratio; do not use `adaptive` without visual input.
-- Image-to-video: provide a first frame.
-- First/last-frame: provide both images and describe the motion between them.
-- Reference-to-video: images, videos, and audio can be combined. Audio needs at
-  least one visual reference.
+---
 
-Write prompts as subject + action + camera path + environment + lighting +
-audio intent. MiniMax responds well to explicit camera direction. Keep the
-requested motion achievable within 4–15 seconds and inspect native audio as
-carefully as the image track.
+## 2. Frame Grid (`5 + 17k`) & Duration Policy
 
-## Provider differences
+H3's temporal VAE operates on an exact `5 + 17k` frame grid at 24 fps:
+- **Short tier (`22, 39, 56, 73, 90, 107` — `0.917s` to `4.458s`)**: Valid on `multi-ref-turbo` for reaction beats, inserts, and fast cuts. **Mandatory closure rule**: short-tier prompts must describe **one micro-action that finishes and settles** inside the clip; never compress a multi-stage walk-and-turn into <5 seconds.
+- **Trained tier (`124, 141, 158, 175, 192, 209, 226, 243, 260, 277, 294, 311, 328, 345, 362` — `5.167s` to `15.083s`)**: Primary narrative range (`124f = 5.167s`, `209f = 8.708s`).
+- Passing `duration` (seconds) snaps upward to the smallest covering `5 + 17k` frame count (`<= 15.083s`). Passing an off-grid `length` fails fast.
+- **209-frame native audio tail rule**: On 209-frame singlepass clips, H3 native audio frequently degrades into metallic/static noise or hallucinated babble after `4.1s`. Set `mute_209_tail: True` (fades and mutes `[4.1s -> end]`) whenever the back half of a 209f shot will sit over BGM or external `voxcpm2_local_tts` dialogue.
 
-The direct MiniMax v2 route currently outputs 2K and supports 4–15 seconds.
-Runway's Hailuo 3.0 route supports 768P/2K and documents 5–15 seconds. Partner
-Nodes require network access and credits. Only the open-weight ComfyUI route is
-local/offline after all models are installed.
+---
+
+## 3. Six-Section Ref2VA Identity & Audio Prompt Contract
+
+Local open-weight H3 runs **without** MiniMax's cloud prompt rewriter, so Qwen3-VL-32B reads your prompt verbatim. For high-identity character shots, structure prompts in this exact 6-section order:
+
+1. **`subject_definitions`** — Bind every reference slot (`<Picture 1>`, `<Picture 2>`, `<Video 1>`) to its concrete role, face/hair/wardrobe identifiers, and screen position. Never cite a `<Picture N>` or `<Video N>` higher than the number of supplied files.
+2. **`summary`** — One sentence stating shot size, camera movement, single primary dramatic action, and location.
+3. **`retention_analysis` (Rules R1–R5)**:
+   - **R1 (Face & cranial geometry)**: Preserve facial bone structure, eye spacing, hairline, and skin tone from the character anchor.
+   - **R2 (Wardrobe & silhouette)**: Lock collar, fabric texture, coat length, and accessories across the motion.
+   - **R3 (Prop & hand state)**: State explicitly which hand holds any prop from start to end of the shot.
+   - **R4 (Lighting & environment separation)**: Override neutral anchor studio lighting with the scene's motivated key/rim light without changing facial identity.
+   - **R5 (Motion reference isolation)**: When `<Video N>` is supplied, borrow **only** camera trajectory or body blocking — never copy the reference video's actor identity or audio (`GetVideoComponents` strips reference video audio automatically).
+4. **`detailed_description`** — Chronological beat-by-beat physical action (`0–2s`, `2–5s`) with explicit camera path and settling pose.
+5. **`overall_soundscape`** — Concrete diegetic Foley and room tone (`rain hitting corrugated iron, wet footsteps, coat rustle`). If the shot has **no spoken dialogue**, state `No speech, no vocalization, no whispers` explicitly so H3 does not invent background speech, and verify afterward with `media_diagnose` (`expect_no_dialogue: True`).
+6. **`non_diegetic_music`** — Either `No background music; pure diegetic soundscape` (preferred when mixing external BGM in post) or a concise instrumentation/mood cue.
+
+### English Structure + `<d>[Chinese] …</d>` Rule
+
+- Write all structural sections (`subject_definitions` through `non_diegetic_music`) in **English**. Unwrapped Chinese prose in structural sections degrades Qwen3-VL motion/retention adherence and triggers CJK lint warnings from `minimax_h3_local_video`.
+- Place spoken Mandarin dialogue **strictly inside `<d>[Chinese] 台词内容</d>`** tags. Note: H3 native `<d>` lip-sync locks facial performance timing, **not** cloned voice identity — replace or layer character-locked speech in post with `voxcpm2_local_tts` when exact recurring voice timbre is required.
+
+---
+
+## 4. Multi-Shot Seam Stitching & Post-Refinement
+
+- **Raw H3 audio edges**: Every raw H3 clip exhibits `30–200ms` of leading silence and a `~50ms` trailing hard cut that clicks on straight `ffmpeg concat`. Always run `h3_scene_stitch` (`30 Hz` HPF, `220ms` head-fill from `0.40s` room tone, `80ms` cosine de-click crossfade, `400ms` low-band seam level match, and `PASS`/`WARN`/`FAIL` seam telemetry) when assembling consecutive H3 shots.
+- **High-resolution mastering**: Keep generation at native `1024x576` / `576x1024` for speed and motion stability, then refine approved cuts per shot (`<= 30s`, `24fps`) to `1536p` or `2k` via `seedvr2_local_upscale` (preserves exact frame count and losslessly copies audio).
+
+---
+
+## 5. License & Distribution Compliance (MiniMax H3 Community License)
+
+Before publishing outputs generated with MiniMax H3 open weights (`publish` stage):
+- **Excluded territories**: Commercial or public distribution under the MiniMax H3 Community License excludes **EU, UK, South Korea, and US** territories unless covered by a separate enterprise agreement. Verify target distribution region in `publish_log`.
+- **AI-generated content disclosure**: Prominent AI-generated media disclosure metadata and visible viewer labeling must be retained in published deliverables.

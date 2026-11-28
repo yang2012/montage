@@ -1,17 +1,13 @@
-"""MiniMax H3-Image text-to-image, on local open weights.
+"""MiniMax H3-Image text-to-image and multi-reference editing on local open weights.
 
-The image half of the local H3 line: a complete English prompt in, a PNG out.
-It exists so a reference still for ``minimax_h3_local_video`` can be produced
-locally in the same weight family and prompt style, with no API cost — and so
-key art / look development does not have to leave the machine.
-
-The bundled graph is the official H3-Image t2i stack with the prompt-enhancer
-stage removed, which is why the prompt must be written in full here: there is
-no model in the graph to expand a short idea. 6 steps, CFG 1, euler/simple.
+Supports both text-to-image generation and 1-16 reference-image editing
+(``<Picture 1>`` ... ``<Picture 16>``) using the single H3-Image INT8 checkpoint
+and ``MiniMaxH3ImageConditioning`` ComfyUI V3 autogrow ``images.image_N`` slots.
 """
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -44,9 +40,11 @@ _STACK_KEY = "minimax-h3-image-local"
 _NODE_CONDITION = "5"
 _NODE_SAMPLER = "7"
 _OUTPUT_NODE = "9"  # SaveImage
+_MAX_REFERENCES = 16
 
 _REQUIRED_MODELS = [item["name"] for item in BUNDLED_MODEL_STACKS[_STACK_KEY]]
 _REQUIRED_NODES = ("MiniMaxH3ImageConditioning",)
+_PICTURE_TAG_RE = re.compile(r"<Picture\s+(\d+)>")
 _ASPECT_RATIO_GEOMETRIES: dict[str, tuple[int, int]] = {
     "16:9": (1024, 576),
     "9:16": (576, 1024),
@@ -59,7 +57,7 @@ _ASPECT_RATIO_GEOMETRIES: dict[str, tuple[int, int]] = {
 
 class MinimaxH3LocalImage(BaseTool):
     name = "minimax_h3_local_image"
-    version = "0.1.1"
+    version = "0.2.0"
     tier = ToolTier.GENERATE
     capability = "image_generation"
     provider = "comfyui"
@@ -71,16 +69,24 @@ class MinimaxH3LocalImage(BaseTool):
     dependencies = []
     setup_offer = COMFYUI_SETUP_OFFER
     install_instructions = (
-        "Point COMFYUI_SERVER_URL (or COMFYUI_IMAGE_SERVER_URL) at a ComfyUI "
-        "instance with the MiniMax H3-Image open weights, then confirm the model "
-        "stack listed by this tool. Missing files report their destination hint "
-        f"and download URL. Setup details: {COMFYUI_SETUP_OFFER['env_var']}."
+        "Point COMFYUI_SERVER_URL (or COMFYUI_IMAGE_SERVER_URL, e.g. "
+        "http://10.10.10.2:8197) at a ComfyUI >= 0.45.0 instance with the "
+        "MiniMax H3-Image open weights. Missing files report their destination "
+        f"hint and download URL. Setup details: {COMFYUI_SETUP_OFFER['env_var']}."
     )
     agent_skills = ["comfyui", "minimax-h3"]
 
-    capabilities = ["text_to_image", "local_generation", "seeded_image"]
+    capabilities = [
+        "text_to_image",
+        "image_to_image",
+        "multi_reference_edit",
+        "local_generation",
+        "seeded_image",
+    ]
     supports = {
-        "reference_image": False,
+        "image_edit": True,
+        "reference_image": True,
+        "multiple_reference_images": True,
         "native_audio": False,
         "seed": True,
         "custom_size": True,
@@ -93,12 +99,12 @@ class MinimaxH3LocalImage(BaseTool):
     fallback_tools = ["flux_image", "comfyui_image", "google_imagen", "openai_image"]
     best_for = [
         "Reference stills for minimax_h3_local_video (same weight family, same prompt style)",
-        "Local key art or look development with zero API cost",
-        "Seeded iteration where the exact seed must be reported back",
+        "Character/scene multi-reference editing (1-16 images via <Picture N>) with zero API cost",
+        "Local key art or look development with seeded reproducibility",
     ]
     not_good_for = [
-        "Identity-consistent character series — there is no character reference in this graph",
-        "Typography — no text-rendering guarantees",
+        "Masked inpainting, ControlNet, or outpainting (no verified path in H3-Image)",
+        "Unquoted Chinese text — always spell out exact characters to render",
     ]
 
     input_schema = {
@@ -108,10 +114,36 @@ class MinimaxH3LocalImage(BaseTool):
             "prompt": {
                 "type": "string",
                 "description": (
-                    "Complete English visual description. No prompt enhancer runs in this "
-                    "graph: give subject, framing, lens, light, palette, texture and explicit "
-                    "negatives."
+                    "Complete English visual description (quote exact on-image Chinese text). "
+                    "In edit mode, cite reference images as <Picture 1> .. <Picture N>."
                 ),
+            },
+            "generation_mode": {
+                "type": "string",
+                "enum": ["generate", "edit"],
+                "default": "generate",
+                "description": "Auto-switches to 'edit' when local reference images are supplied.",
+            },
+            "image_path": {
+                "type": "string",
+                "description": "Single local reference image path (<Picture 1>) for editing.",
+            },
+            "image_paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": _MAX_REFERENCES,
+                "description": "Up to 16 local reference image paths (<Picture 1> .. <Picture 16>).",
+            },
+            "images": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": _MAX_REFERENCES,
+                "description": "Alias normalized by image_selector for reference image paths.",
+            },
+            "ensure_picture_token": {
+                "type": "boolean",
+                "default": True,
+                "description": "Prepend <Picture 1> in edit mode when prompt mentions no <Picture N>.",
             },
             "output_path": {
                 "type": "string",
@@ -143,9 +175,11 @@ class MinimaxH3LocalImage(BaseTool):
         "type": "object",
         "properties": {
             "output": {"type": "string"},
+            "operation": {"type": "string"},
             "width": {"type": "integer"},
             "height": {"type": "integer"},
             "seed": {"type": "integer"},
+            "reference_count": {"type": "integer"},
             "model": {"type": "string"},
             "workflow_provenance": {"type": "object"},
         },
@@ -156,18 +190,45 @@ class MinimaxH3LocalImage(BaseTool):
     )
     retry_policy = RetryPolicy(max_retries=0)
     idempotency_key_fields = [
-        "prompt", "aspect_ratio", "width", "height", "seed", "steps", "cfg", "sampler", "scheduler", "workflow_path",
+        "prompt",
+        "generation_mode",
+        "image_path",
+        "image_paths",
+        "images",
+        "aspect_ratio",
+        "width",
+        "height",
+        "seed",
+        "steps",
+        "cfg",
+        "sampler",
+        "scheduler",
+        "workflow_path",
     ]
     side_effects = ["writes a PNG to output_path", "runs GPU work on the ComfyUI host"]
     user_visible_verification = [
-        "Open the still and confirm it matches the prompt before using it as a reference",
+        "Open the still and confirm it matches the prompt and preserves referenced identities",
     ]
 
     def __init__(self) -> None:
         self._client = ComfyUIClient(capability="image")
 
+    def accepts_image_input(self, inputs: dict[str, Any]) -> bool:
+        """Duck-typed ImageSelector hook: local paths up to 16 refs are supported;
+        remote URLs, masks, and precise_edit are not."""
+        if inputs.get("mask_path") or inputs.get("mask_url"):
+            return False
+        if inputs.get("image_url") or inputs.get("image_urls"):
+            return False
+        if inputs.get("generation_mode") == "precise_edit":
+            return False
+        refs = self._collect_reference_paths(inputs)
+        return len(refs) <= _MAX_REFERENCES
+
     def get_status(self) -> ToolStatus:
         if not self._client.is_available():
+            if self._client.supervisor_reachable():
+                return ToolStatus.AVAILABLE
             return ToolStatus.UNAVAILABLE
         _, missing = self._client.check_models(_REQUIRED_MODELS)
         if missing:
@@ -198,15 +259,26 @@ class MinimaxH3LocalImage(BaseTool):
             import PIL.Image  # noqa: F401
         except ImportError as exc:
             raise RuntimeError("Pillow is required to verify generated images") from exc
-        if not self._client.is_available():
+        if not self._client.is_available() and not self._client.supervisor_reachable():
             raise RuntimeError(self._client.unavailable_reason())
 
     def estimate_cost(self, inputs: dict[str, Any]) -> float:
         return 0.0
 
     def estimate_runtime(self, inputs: dict[str, Any]) -> float:
-        # Measured 2-9s for a 1024x576 / 6-step still on a warm GB10 box.
         return 15.0
+
+    @staticmethod
+    def _collect_reference_paths(inputs: dict[str, Any]) -> list[str]:
+        list_items = inputs.get("image_paths") or inputs.get("images")
+        if isinstance(list_items, list) and list_items:
+            ordered = [str(item).strip() for item in list_items if str(item or "").strip()]
+            single_val = str(inputs.get("image_path") or "").strip()
+            if single_val and single_val not in ordered:
+                ordered.insert(0, single_val)
+            return ordered
+        single_val = str(inputs.get("image_path") or "").strip()
+        return [single_val] if single_val else []
 
     @staticmethod
     def _find_node_by_class(workflow: dict[str, Any], preferred_id: str, class_type: str) -> str | None:
@@ -227,6 +299,29 @@ class MinimaxH3LocalImage(BaseTool):
         resume_id = inputs.get("resume_prompt_id")
         if not prompt and not resume_id:
             return ToolResult(success=False, error="prompt is required")
+
+        ref_strings = self._collect_reference_paths(inputs)
+        if len(ref_strings) > _MAX_REFERENCES:
+            return ToolResult(
+                success=False,
+                error=f"MiniMax H3-Image accepts at most {_MAX_REFERENCES} reference images; got {len(ref_strings)}",
+            )
+
+        requested_mode = str(inputs.get("generation_mode") or ("edit" if ref_strings else "generate"))
+        if requested_mode == "edit" and not ref_strings and not resume_id:
+            return ToolResult(
+                success=False,
+                error="generation_mode='edit' requires at least one reference image (image_path or image_paths)",
+            )
+        ref_paths: list[Path] = []
+        if not resume_id:
+            for raw_ref in ref_strings:
+                p = Path(raw_ref)
+                if not p.is_file():
+                    return ToolResult(success=False, error=f"reference image not found: {p}")
+                ref_paths.append(p)
+        else:
+            ref_paths = [Path(r) for r in ref_strings]
 
         aspect_ratio = inputs.get("aspect_ratio")
         default_w, default_h = 1024, 576
@@ -258,7 +353,29 @@ class MinimaxH3LocalImage(BaseTool):
                 error=f"width/height must be in [256, 2048]; got {width}x{height}",
             )
 
-        if not self._client.is_available():
+        final_prompt = prompt
+        augmented = False
+        if ref_paths and final_prompt:
+            cited = [int(m) for m in _PICTURE_TAG_RE.findall(final_prompt)]
+            bad_tags = [idx for idx in cited if idx < 1 or idx > len(ref_paths)]
+            if bad_tags:
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"prompt cites out-of-range <Picture N> tag(s) {bad_tags} "
+                        f"for {len(ref_paths)} bound reference image(s)"
+                    ),
+                )
+            if not cited and inputs.get("ensure_picture_token", True):
+                tags = " ".join(f"<Picture {i + 1}>" for i in range(len(ref_paths)))
+                final_prompt = f"{tags} {final_prompt}"
+                augmented = True
+
+        try:
+            ready = self._client.ensure_running()
+        except ComfyUIError as exc:
+            return ToolResult(success=False, error=str(exc), data={"setup_offer": COMFYUI_SETUP_OFFER})
+        if not ready:
             return ToolResult(
                 success=False,
                 error=self._client.unavailable_reason(),
@@ -283,7 +400,7 @@ class MinimaxH3LocalImage(BaseTool):
                     data={"missing_nodes": missing_nodes, "setup_offer": COMFYUI_SETUP_OFFER},
                     error=(
                         "ComfyUI is running but missing required MiniMax H3-Image nodes: "
-                        f"{', '.join(missing_nodes)}. Update ComfyUI to a build with MiniMax H3 support."
+                        f"{', '.join(missing_nodes)}. Update ComfyUI (>= 0.45.0) for MiniMax H3-Image support."
                     ),
                 )
 
@@ -335,10 +452,26 @@ class MinimaxH3LocalImage(BaseTool):
                         ),
                     )
                 assert node_cond and node_sampler
+                cond_patch: dict[str, Any] = {
+                    "prompt": final_prompt,
+                    "width": width,
+                    "height": height,
+                }
+                extra_nodes: dict[str, dict[str, Any]] = {}
+                for idx, ref_p in enumerate(ref_paths, start=1):
+                    uploaded_name = self._client.upload_image(ref_p, f"om_h3img_ref{idx}_{ref_p.name}")
+                    load_id = f"reference{idx}"
+                    extra_nodes[load_id] = {
+                        "class_type": "LoadImage",
+                        "inputs": {"image": uploaded_name},
+                    }
+                    # ComfyUI V3 autogrow slot path: must be images.image_N (bare image_N fails on >=0.45.0).
+                    cond_patch[f"images.image_{idx}"] = [load_id, 0]
+
                 workflow = ComfyUIClient.patch_workflow(
                     template,
                     {
-                        node_cond: {"prompt": prompt, "width": width, "height": height},
+                        node_cond: cond_patch,
                         node_sampler: {
                             "seed": seed,
                             "steps": steps,
@@ -348,6 +481,8 @@ class MinimaxH3LocalImage(BaseTool):
                         },
                     },
                 )
+                workflow.update(extra_nodes)
+
             paths = self._client.generate(
                 workflow,
                 output_node=output_node,
@@ -387,10 +522,15 @@ class MinimaxH3LocalImage(BaseTool):
                 artifacts=[str(p) for p in paths],
             )
 
+        operation_label = "image_to_image" if ref_paths else "text_to_image"
         data: dict[str, Any] = {
             "provider": "comfyui",
             "model": "MiniMax H3-Image (local open weights, INT8)",
-            "prompt": prompt,
+            "operation": operation_label,
+            "prompt": final_prompt,
+            "prompt_augmented": augmented,
+            "reference_images": [str(p) for p in ref_paths],
+            "reference_count": len(ref_paths),
             "output": str(paths[0]),
             "format": "png",
             "width": size[0],
@@ -406,6 +546,7 @@ class MinimaxH3LocalImage(BaseTool):
                 "output_node": output_node,
                 "model_stack": model_stack(_STACK_KEY, inputs),
                 "seed": seed,
+                "reference_count": len(ref_paths),
             },
             "timing": dict(getattr(self._client, "last_timing", None) or {}),
         }

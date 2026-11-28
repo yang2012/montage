@@ -1,0 +1,284 @@
+name: short-drama
+version: "1.0"
+description: >
+  Character-driven narrative short-drama pipeline (episodic micro-dramas, suspense/romance/sci-fi
+  scenes, multi-actor dialogue sequences) optimized for local MiniMax H3 + H3-Image, Spark VoxCPM2
+  zero-shot dialogue, FunASR forced subtitle alignment, shot-to-shot continuity locks, audio-edge
+  seam stitching, and optional SeedVR2 1536p/2K refinement.
+category: cinematic
+stability: beta
+default_checkpoint_policy: guided
+
+reference_input:
+  supported: true
+  analysis_depth: deep
+  analysis_tools:
+    - video_analyzer
+    - media_diagnose
+    - transcript_fetcher
+    - video_downloader
+    - scene_detect
+    - frame_sampler
+
+orchestration:
+  mode: executive-producer
+  skill: pipelines/short-drama/executive-producer
+  budget_default_usd: 1.00
+  max_revisions_per_stage: 3
+  max_send_backs: 3
+  max_wall_time_minutes: 25
+
+extensions:
+  custom_scripts: true
+  custom_playbooks: true
+  custom_skills: true
+  custom_tools: false
+
+required_skills:
+  - pipelines/short-drama/executive-producer
+  - pipelines/short-drama/research-director
+  - pipelines/short-drama/proposal-director
+  - pipelines/short-drama/script-director
+  - pipelines/short-drama/scene-director
+  - pipelines/short-drama/asset-director
+  - pipelines/short-drama/edit-director
+  - pipelines/short-drama/compose-director
+  - pipelines/short-drama/publish-director
+  - meta/reviewer
+  - meta/checkpoint-protocol
+  - meta/animation-runtime-selector
+
+compatible_playbooks:
+  recommended:
+    - flat-motion-graphics
+  also_works:
+    - clean-professional
+    - minimalist-diagram
+  custom_allowed: true
+
+stages:
+  - name: research
+    skill: pipelines/short-drama/research-director
+    produces:
+      - research_brief
+    tools_available:
+      - web_search
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Genre conventions, dramatic hook mechanics, and visual atmosphere are grounded
+      - Character archetypes and wardrobe/prop silhouettes are visually distinct
+      - Soundscape and dialogue rhythm fit the target aspect ratio (9:16 vertical or 16:9 widescreen)
+      - At least 3 distinct narrative/visual directions are surfaced
+    success_criteria:
+      - Schema-valid research_brief artifact
+      - Visual, lighting, and soundscape references are concrete
+
+  - name: proposal
+    skill: pipelines/short-drama/proposal-director
+    required_artifacts_in:
+      - research_brief
+    optional_artifacts_in:
+      - source_media_review
+    produces:
+      - proposal_packet
+      - decision_log
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Dramatic conflict, character roster, and knowledge boundaries are explicit
+      - Aspect ratio (9:16 vs 16:9) and H3 recipe routing plan match available hardware
+      - Character voice strategy (VoxCPM2 reference WAV vs audition vs cloud TTS) is explicit
+      - Both composition runtimes (Remotion and HyperFrames) were presented before locking render_runtime
+      - Music plan discovers library, search, and generation capabilities honestly
+    success_criteria:
+      - Schema-valid proposal_packet artifact
+      - At least 3 concept options with distinct dramatic stakes
+      - Delivery promise and cost breakdown recorded
+
+  - name: script
+    skill: pipelines/short-drama/script-director
+    required_artifacts_in:
+      - proposal_packet
+    produces:
+      - script
+    optional_tools:
+      - transcriber
+      - spark_funasr_align
+    tools_available:
+      - transcriber
+      - spark_funasr_align
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Causal motivation chain holds across every beat (no unmotivated turns)
+      - Character knowledge boundaries hold (no character acts on information they have not witnessed)
+      - Every scene produces an observable dramatic value shift
+      - Spoken Mandarin clauses stay <= 30 Han characters and avoid ellipses/em-dashes for predictable VoxCPM2 timing
+    success_criteria:
+      - Schema-valid script artifact
+      - Dialogue beats budgeted to concrete shot durations
+
+  - name: scene_plan
+    skill: pipelines/short-drama/scene-director
+    required_artifacts_in:
+      - script
+    optional_artifacts_in:
+      - proposal_packet
+    produces:
+      - scene_plan
+    optional_tools:
+      - shot_continuity
+      - frame_sampler
+    tools_available:
+      - shot_continuity
+      - frame_sampler
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Character anchor sheets are de-contextualized (neutral backdrop, zero scene lighting bleed)
+      - Every shot maps to H3's 5 + 17k frame grid (22..362 @ 24fps) with single-action closure on short-tier (<124f) shots
+      - Start/end continuity states, locks, and allowed_changes pass shot_continuity check without cycles or drift
+      - 7-column storyboard covers framing, blocking, retention rules R1-R5, soundscape, and dialogue timing
+    success_criteria:
+      - Schema-valid scene_plan artifact
+      - Continuity graph validated across all consecutive cuts
+
+  - name: assets
+    skill: pipelines/short-drama/asset-director
+    required_artifacts_in:
+      - scene_plan
+    optional_artifacts_in:
+      - script
+      - brief
+    produces:
+      - asset_manifest
+    optional_tools:
+      - image_selector
+      - video_selector
+      - tts_selector
+      - minimax_h3_local_image
+      - minimax_h3_local_video
+      - voxcpm2_local_tts
+      - spark_funasr_align
+      - media_diagnose
+      - shot_continuity
+      - subtitle_gen
+      - pixabay_music
+      - freesound_music
+      - music_gen
+    tools_available:
+      - image_selector
+      - video_selector
+      - tts_selector
+      - minimax_h3_local_image
+      - minimax_h3_local_video
+      - voxcpm2_local_tts
+      - spark_funasr_align
+      - media_diagnose
+      - shot_continuity
+      - subtitle_gen
+      - pixabay_music
+      - freesound_music
+      - music_gen
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Character anchors generated before multi-ref shot keyframes
+      - H3 Ref2VA prompts follow the 6-section English structure with Mandarin strictly inside <d>[Chinese] ...</d>
+      - Non-dialogue shots pass media_diagnose(expect_no_dialogue=True) without invented speech
+      - Character speech generated via approved voice references and aligned via spark_funasr_align or subtitle_gen
+    success_criteria:
+      - Schema-valid asset_manifest artifact
+      - All generated media files exist on disk and pass media_diagnose technical screening
+
+  - name: edit
+    skill: pipelines/short-drama/edit-director
+    required_artifacts_in:
+      - scene_plan
+      - asset_manifest
+    optional_artifacts_in:
+      - script
+    produces:
+      - edit_decisions
+    optional_tools:
+      - shot_continuity
+      - media_diagnose
+    tools_available:
+      - shot_continuity
+      - media_diagnose
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Cut-window preview (cuts.mp4 + scene.mp4) confirms eyeline, wardrobe, lighting, and motion continuity
+      - 209-frame clips mute degraded native tail audio after 4.1s when backed by dialogue or BGM
+      - Dialogue placement respects lip/reaction beats and leaves clean room-tone bridges
+    success_criteria:
+      - Schema-valid edit_decisions artifact
+      - Continuity check passes across all assembled cuts
+
+  - name: compose
+    skill: pipelines/short-drama/compose-director
+    required_artifacts_in:
+      - edit_decisions
+      - asset_manifest
+    optional_artifacts_in:
+      - scene_plan
+    produces:
+      - render_report
+      - final_review
+    required_tools:
+      - video_compose
+      - audio_mixer
+    optional_tools:
+      - h3_scene_stitch
+      - seedvr2_local_upscale
+      - hyperframes_compose
+      - video_stitch
+      - video_trimmer
+      - color_grade
+      - audio_enhance
+      - media_diagnose
+    tools_available:
+      - video_compose
+      - hyperframes_compose
+      - h3_scene_stitch
+      - seedvr2_local_upscale
+      - audio_mixer
+      - video_stitch
+      - video_trimmer
+      - color_grade
+      - audio_enhance
+      - media_diagnose
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - H3 shot seams are de-clicked and head-filled via h3_scene_stitch (no raw concat clicks)
+      - Optional SeedVR2 1536p/2K refinement runs per shot (<=30s) prior to master assembly and preserves frame count
+      - render_runtime matches proposal_packet without silent substitution
+      - Final output passes media_diagnose technical verification
+    success_criteria:
+      - Schema-valid render_report artifact
+      - Master output passes ffprobe and media_diagnose checks
+
+  - name: publish
+    skill: pipelines/short-drama/publish-director
+    required_artifacts_in:
+      - render_report
+      - final_review
+    optional_artifacts_in:
+      - proposal_packet
+      - script
+    produces:
+      - publish_log
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - MiniMax H3 Community License territory restrictions (EU/UK/KR/US exclusion) are checked and recorded
+      - Prominent AI-generated media disclosure metadata and viewer labeling are included
+      - Technical pass metrics are clearly distinguished from human creative sign-off
+    success_criteria:
+      - Schema-valid publish_log artifact
+      - Compliance and disclosure fields populated

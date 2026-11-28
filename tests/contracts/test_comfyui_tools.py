@@ -154,6 +154,10 @@ EXPECTED_WORKFLOWS = [
     "ace-step-1-t2a.json",
     "minimax-h3-image-t2i.json",
     "minimax-h3-ref2va-209.json",
+    "minimax-h3-sol-attn-portrait-124.json",
+    "minimax-h3-multi-ref-turbo.json",
+    "minimax-h3-omniref-vsa-124.json",
+    "seedvr2-3b-int8-refinement.json",
 ]
 
 
@@ -1774,23 +1778,242 @@ class TestMinimaxH3LocalTools:
         tool = MinimaxH3LocalVideo()
 
         assert tool.execute({"prompt": "x", "operation": "text_to_video"}).success is False
+
+        # In auto mode, unsupported aspect ratios, durations > 15.083s, and off-grid lengths fail fast
+        bad_square = tool.execute({
+            "prompt": "x", "reference_image_path": str(ref), "aspect_ratio": "1:1"
+        })
+        assert bad_square.success is False
+        assert "1024x576" in bad_square.error and "576x1024" in bad_square.error
+
+        bad_offgrid = tool.execute({
+            "prompt": "x", "reference_image_path": str(ref), "length": 100
+        })
+        assert bad_offgrid.success is False
+        assert "5 + 17k" in bad_offgrid.error
+
+        # When pinning recipe='ref2va-209', 9:16, non-209 duration, and >1 ref image still fail fast
         bad_ratio = tool.execute({
-            "prompt": "x", "reference_image_path": str(ref), "aspect_ratio": "9:16"
+            "prompt": "x",
+            "recipe": "ref2va-209",
+            "reference_image_path": str(ref),
+            "aspect_ratio": "9:16",
         })
         assert bad_ratio.success is False
-        assert "16:9" in bad_ratio.error
+        assert "1024x576" in bad_ratio.error
 
         bad_dur = tool.execute({
-            "prompt": "x", "reference_image_path": str(ref), "duration": "5"
+            "prompt": "x",
+            "recipe": "ref2va-209",
+            "reference_image_path": str(ref),
+            "duration": "5",
         })
         assert bad_dur.success is False
         assert "209 frames" in bad_dur.error
 
         bad_multi = tool.execute({
-            "prompt": "x", "reference_image_paths": [str(ref), str(ref)]
+            "prompt": "x",
+            "recipe": "ref2va-209",
+            "reference_image_paths": [str(ref), str(ref)],
         })
         assert bad_multi.success is False
-        assert "1 reference image" in bad_multi.error
+        assert "1 image" in bad_multi.error
+
+    def test_h3_image_multi_reference_edit_wires_dotted_autogrow_slots(self, tmp_path):
+        from PIL import Image
+
+        ref1 = tmp_path / "r1.png"
+        ref2 = tmp_path / "r2.png"
+        Image.new("RGB", (64, 64), "red").save(ref1)
+        Image.new("RGB", (64, 64), "blue").save(ref2)
+        out_path = tmp_path / "edit_out.png"
+
+        tool = MinimaxH3LocalImage()
+        tool._client.is_available = lambda: True
+        tool._client.ensure_running = lambda **kw: True
+        tool._client.check_models = lambda required: (list(required), [])
+        tool._client.check_nodes = lambda required: (list(required), [])
+        uploaded = []
+        tool._client.upload_image = lambda p, *a: uploaded.append(Path(p).name) or f"srv_{Path(p).name}"
+        seen = {}
+
+        def fake_generate(workflow, output_node, dest, **kw):
+            seen["workflow"] = workflow
+            Image.new("RGB", (1024, 576)).save(dest)
+            return [Path(dest)]
+
+        tool._client.generate = fake_generate
+        assert tool.accepts_image_input({"image_paths": [str(ref1), str(ref2)]}) is True
+
+        # Out-of-bounds <Picture 3> with 2 refs fails fast
+        bad_label = tool.execute({
+            "prompt": "Combine <Picture 1> and <Picture 3>",
+            "image_paths": [str(ref1), str(ref2)],
+            "output_path": str(out_path),
+        })
+        assert bad_label.success is False
+        assert "[3]" in bad_label.error
+
+        res = tool.execute({
+            "prompt": "Place <Picture 1> inside <Picture 2>",
+            "image_paths": [str(ref1), str(ref2)],
+            "output_path": str(out_path),
+            "seed": 99,
+        })
+        assert res.success is True, res.error
+        assert res.data["operation"] == "image_to_image"
+        assert res.data["reference_count"] == 2
+        cond_inputs = seen["workflow"]["5"]["inputs"]
+        assert cond_inputs["images.image_1"] == ["reference1", 0]
+        assert cond_inputs["images.image_2"] == ["reference2", 0]
+        assert seen["workflow"]["reference1"]["inputs"]["image"] == "srv_r1.png"
+        assert seen["workflow"]["reference2"]["inputs"]["image"] == "srv_r2.png"
+
+    def test_h3_video_multi_recipe_routing_and_video_refs(self, tmp_path, monkeypatch):
+        ref1 = tmp_path / "a.png"
+        ref2 = tmp_path / "b.png"
+        vref = tmp_path / "motion.mp4"
+        ref1.write_bytes(b"png1")
+        ref2.write_bytes(b"png2")
+        vref.write_bytes(b"mp4")
+
+        tool = MinimaxH3LocalVideo()
+        tool._client.is_available = lambda: True
+        tool._client.ensure_running = lambda **kw: True
+        tool._client.check_models = lambda required: (list(required), [])
+        tool._client.check_nodes = lambda required: (list(required), [])
+        tool._client.upload_image = lambda p, *a: f"up_{Path(p).name}"
+        tool._client.upload_video = lambda p, *a: f"vid_{Path(p).name}"
+        monkeypatch.setattr(tool, "_has_audio_stream", lambda p: True)
+
+        captured = []
+
+        def fake_generate(workflow, output_node, dest, **kw):
+            captured.append((output_node, workflow))
+            Path(dest).write_bytes(b"mp4")
+            return [Path(dest)]
+
+        tool._client.generate = fake_generate
+
+        # 1) 9:16 single-ref at ~5s -> auto routes to sol-attn-portrait-124
+        monkeypatch.setattr(
+            "tools.video.minimax_h3_local_video.probe_output",
+            lambda p: {"video_width": 576, "video_height": 1024, "duration_seconds": 5.167},
+        )
+        r_portrait = tool.execute({
+            "prompt": "Portrait shot of <Picture 1> smiling; <d>[Chinese] 你好。</d>",
+            "reference_image_path": str(ref1),
+            "aspect_ratio": "9:16",
+            "duration": 5.0,
+            "output_path": str(tmp_path / "p.mp4"),
+            "seed": 11,
+        })
+        assert r_portrait.success is True, r_portrait.error
+        assert r_portrait.data["recipe"] == "sol-attn-portrait-124"
+        assert r_portrait.data["num_frames"] == 124
+        assert captured[-1][1]["r2_sparse"]["inputs"]["selection"] == "sol-attn"
+
+        # 2) visible_actors=2 at 16:9 124f single composite ref -> auto routes to omniref-vsa-124 when installed
+        monkeypatch.setattr(
+            "tools.video.minimax_h3_local_video.probe_output",
+            lambda p: {"video_width": 1024, "video_height": 576, "duration_seconds": 5.167},
+        )
+        r_omni = tool.execute({
+            "prompt": "Two-shot from composite <Picture 1> talking in rain.",
+            "reference_image_path": str(ref1),
+            "visible_actors": 2,
+            "length": 124,
+            "output_path": str(tmp_path / "omni.mp4"),
+            "seed": 12,
+        })
+        assert r_omni.success is True, r_omni.error
+        assert r_omni.data["recipe"] == "omniref-vsa-124"
+
+        # 3) Short-tier 56 frames + multi-image + motion reference video -> routes to multi-ref-turbo
+        monkeypatch.setattr(
+            "tools.video.minimax_h3_local_video.probe_output",
+            lambda p: {"video_width": 1024, "video_height": 576, "duration_seconds": 2.333},
+        )
+        r_multi = tool.execute({
+            "prompt": "<Picture 1> and <Picture 2> follow camera motion of <Video 1>.",
+            "reference_image_paths": [str(ref1), str(ref2)],
+            "reference_video_paths": [str(vref)],
+            "length": 56,
+            "output_path": str(tmp_path / "multi.mp4"),
+            "seed": 13,
+        })
+        assert r_multi.success is True, r_multi.error
+        assert r_multi.data["recipe"] == "multi-ref-turbo"
+        assert r_multi.data["frame_tier"] == "measured-short"
+        wf_multi = captured[-1][1]
+        assert wf_multi["r2_8"]["inputs"]["length"] == 56
+        assert wf_multi["r2_8"]["inputs"]["ref_videos.ref_video_0"] == ["h3_ref_video_0_components", 0]
+
+    def test_supervisor_ensure_running_and_seedvr2_upscale(self, tmp_path, monkeypatch):
+        from tools._comfyui.client import ComfyUIClient
+        from tools.enhancement.seedvr2_local_upscale import SeedVR2LocalUpscale
+
+        monkeypatch.setenv("COMFYUI_SUPERVISOR_URL", "http://10.10.10.2:8300")
+        posted = {}
+
+        def fake_post(url, json=None, timeout=None, **kw):
+            posted["url"] = url
+            posted["json"] = json
+            return type("Resp", (), {
+                "status_code": 200,
+                "raise_for_status": lambda self: None,
+                "json": lambda self: {"ready": True},
+            })()
+
+        client = ComfyUIClient("http://10.10.10.2:8198")
+        calls = {"avail": 0}
+        client.is_available = lambda: (calls.__setitem__("avail", calls["avail"] + 1) or calls["avail"] > 1)
+        monkeypatch.setattr("tools._comfyui.client.requests.post", fake_post)
+        assert client.ensure_running(timeout_sec=90) is True
+        assert posted["url"] == "http://10.10.10.2:8300/ensure"
+        assert posted["json"]["port"] == 8198
+        assert posted["json"]["unit"] == "comfyui-hd2k.service"
+
+        # SeedVR2 contract & mocked execution (no audio stream -> direct copy)
+        upscaler = SeedVR2LocalUpscale("http://10.10.10.2:8198")
+        assert upscaler.tier == ToolTier.ENHANCE
+        assert upscaler.capability == "enhancement"
+        assert upscaler.estimate_cost({"video_path": "x.mp4"}) == 0.0
+
+        src_vid = tmp_path / "src_1024x576.mp4"
+        src_vid.write_bytes(b"srcmp4")
+        out_vid = tmp_path / "out_2k.mp4"
+
+        upscaler._client.ensure_running = lambda **kw: True
+        upscaler._probe_stack = lambda: {"ready": True, "reachable": True}
+        upscaler._client.upload_video = lambda p: "uploaded_src.mp4"
+
+        def fake_up_gen(workflow, output_node, dest, **kw):
+            assert workflow["resize"]["inputs"]["width"] == 2048
+            assert workflow["resize"]["inputs"]["height"] == 1152
+            assert workflow["sample"]["inputs"]["seed"] == 17
+            Path(dest).write_bytes(b"upscaled2k")
+            return [Path(dest)]
+
+        upscaler._client.generate = fake_up_gen
+        monkeypatch.setattr(
+            "tools.enhancement.seedvr2_local_upscale._probe_video",
+            lambda p: (
+                {"width": 1024, "height": 576, "fps": 24.0, "duration_sec": 5.167, "frames": 124, "audio_count": 0}
+                if Path(p) == src_vid
+                else {"width": 2048, "height": 1152, "fps": 24.0, "duration_sec": 5.167, "frames": 124, "audio_count": 0}
+            ),
+        )
+        up_res = upscaler.execute({
+            "video_path": str(src_vid),
+            "target": "2k",
+            "seed": 17,
+            "output_path": str(out_vid),
+        })
+        assert up_res.success is True, up_res.error
+        assert up_res.data["width"] == 2048
+        assert up_res.data["height"] == 1152
+        assert out_vid.is_file()
 
     def test_h3_video_resume_skips_reference_upload(self, tmp_path, monkeypatch):
         tool = MinimaxH3LocalVideo()

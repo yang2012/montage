@@ -294,6 +294,22 @@ Retrieval-first montage of real footage from free stock and open archives (beta)
 | Edit Director | `pipelines/documentary-montage/edit-director.md` | `edit` | Beat arrangement (hero slots hold longest), subject/scale alternation between cuts, music sync |
 | Compose Director | `pipelines/documentary-montage/compose-director.md` | `compose` | Duration and canvas verification, uniform LUT across the timeline |
 
+### Short-Drama Pipeline (`pipelines/short-drama/`) — v1.0 (beta)
+
+Character-driven narrative short-drama pipeline engineered for local MiniMax H3 + H3-Image, Spark VoxCPM2 zero-shot dialogue, FunASR timestamp alignment, continuity locks, seam de-clicking, and SeedVR2 1536p/2K refinement.
+
+| Skill | File | Stage | Key Capabilities |
+|-------|------|-------|-----------------|
+| **Executive Producer** | `pipelines/short-drama/executive-producer.md` | `all` | **8-stage narrative orchestration, story causal/knowledge gates, continuity & seam QA** |
+| Research Director | `pipelines/short-drama/research-director.md` | `research` | Genre hook mechanics, silhouette contrast, lighting & diegetic soundscape research |
+| Proposal Director | `pipelines/short-drama/proposal-director.md` | `proposal` | Stakes, H3 recipe routing, VoxCPM2 voice strategy, runtime lock, music discovery |
+| Script Director | `pipelines/short-drama/script-director.md` | `script` | Causal chain, character knowledge boundary gate, <=30-char VoxCPM2 clause budgeting |
+| Scene Director | `pipelines/short-drama/scene-director.md` | `scene_plan` | De-contextualized anchors, 5+17k frame grid, 7-column storyboard, `shot_continuity` locks |
+| Asset Director | `pipelines/short-drama/asset-director.md` | `assets` | Multi-ref H3-Image keyframes, 6-section Ref2VA video, VoxCPM2 + FunASR, `media_diagnose` |
+| Edit Director | `pipelines/short-drama/edit-director.md` | `edit` | Cut-window `cuts.mp4` preview, 209-frame 4.1s tail policy, dialogue/Foley balance |
+| Compose Director | `pipelines/short-drama/compose-director.md` | `compose` | Per-shot `seedvr2_local_upscale`, `h3_scene_stitch` seam de-click, Remotion/HyperFrames render |
+| Publish Director | `pipelines/short-drama/publish-director.md` | `publish` | MiniMax H3 Community License territory check (`EU/UK/KR/US`), AI disclosure metadata |
+
 ## Meta Skills
 
 Cross-cutting skills that apply to all pipelines:
@@ -348,6 +364,6 @@ Claude Code accesses them via symlinks in `.claude/skills/`.
 | **Animation (GSAP)** | `gsap` (router), `gsap-core`, `gsap-timeline`, `gsap-plugins`, `gsap-utils`, `gsap-react`, `gsap-performance`, `gsap-scrolltrigger`, `gsap-frameworks` | See each skill's `SKILL.md` |
 | **Character Animation** | `character-rigging`, `svg-character-animation`, `pose-library-design`, `canvas-procedural-animation`, `character-animation-qa` | Local OpenMontage skill |
 | **3D Assets** | `3d-asset-generation`, `atlas-cloud` | Local OpenMontage skill |
-| **Providers (video / image / TTS / music)** | `gemini-omni`, `minimax-h3`, `comfyui`, `dashscope`, `doubao-tts`, `azure-text-to-speech`, `lyria` | Local OpenMontage skill; see each skill's `SKILL.md` |
+| **Providers (video / image / TTS / music)** | `gemini-omni`, `minimax-h3`, `voxcpm2-tts`, `comfyui`, `dashscope`, `doubao-tts`, `azure-text-to-speech`, `lyria` | Local OpenMontage skill; see each skill's `SKILL.md` |
 | **Screen Capture** | `synthetic-screen-recording` (Remotion TerminalScene demos) | Local OpenMontage skill |
 | **Maintenance** | `provider-model-refresh`, `provider-refresh-oct23` (provider/model refresh procedures) | Local OpenMontage skill |
