@@ -25,6 +25,31 @@ For local ComfyUI, export the official workflow in API format and pass
 required diffusion model, Qwen3-VL text encoder, video VAE, and audio VAE; it
 does not silently download large weights.
 
+### Dedicated local tools (bundled recipe, reference-conditioned)
+
+Two tools ship the open-weight graphs as a first-class local path, so the common
+cases do not need a hand-exported workflow:
+
+| Tool | Recipe | Inputs it handles for you |
+|------|--------|---------------------------|
+| `minimax_h3_local_image` | H3-Image t2i, 6 steps, CFG 1 | full prompt (no enhancer runs locally) |
+| `minimax_h3_local_video` | H3 ref2va, 209 frames, 1024x576, 24fps, native audio | **uploads the reference image**, injects prompt + seed, `<Picture 1>` handling |
+
+Use these when the request is "one still, then a shot from it". Reach for
+`comfyui_video` with `model_family: "minimax_h3_local"` plus a custom
+`workflow_path`/`output_node` only when you need a different graph: its generic
+custom-workflow path does not inject prompts, seeds, or reference images, and it
+cannot upload a local file for a `LoadImage` node.
+
+Recipe facts are fixed, not knobs — 8.708s per shot, landscape only, one
+reference image, no audio reference. Ask for another geometry or length and the
+tool raises instead of resampling. Shoot the full 209 frames and cut what you
+need in the edit stage. Record the returned `seed`, `workflow_hash` and the
+reference still, because that triplet plus the prompt is the reproducibility
+contract. Point `COMFYUI_SERVER_URL` (or `COMFYUI_VIDEO_SERVER_URL` /
+`COMFYUI_IMAGE_SERVER_URL`) at the host; `get_status()` stays `degraded` while
+any weight in the stack is missing.
+
 ## Operations and prompting
 
 - Text-to-video: concrete ratio; do not use `adaptive` without visual input.

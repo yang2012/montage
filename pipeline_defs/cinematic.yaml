@@ -172,6 +172,8 @@ stages:
       - audio_enhance
       - image_selector
       - video_selector
+      - minimax_h3_local_image
+      - minimax_h3_local_video
       - threejs_world
       - threejs_asset_catalog
       - atlas_3d
@@ -185,6 +187,8 @@ stages:
       - audio_enhance
       - image_selector
       - video_selector
+      - minimax_h3_local_image
+      - minimax_h3_local_video
       - threejs_world
       - threejs_asset_catalog
       - atlas_3d

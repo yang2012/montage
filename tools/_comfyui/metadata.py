@@ -58,6 +58,66 @@ BUNDLED_MODEL_STACKS: dict[str, list[dict[str, Any]]] = {
             "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae",
         },
     ],
+    # Reference-to-video + native audio, 209 frames @ 24fps @ 1024x576.
+    # This is the local open-weight recipe used by the H3 local tools; it is a
+    # distinct graph from the fl2va stack above (different UNET and a 4-step
+    # turbo LoRA), so it carries its own key.
+    "minimax-h3-ref2va-local": [
+        {
+            "role": "diffusion_model",
+            "name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            "quantization": "INT8 ConvRot",
+            "destination_hint": "ComfyUI/models/diffusion_models/",
+            "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/diffusion_models",
+        },
+        {
+            "role": "text_encoder",
+            "name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "quantization": "NVFP4 AWQ",
+            "destination_hint": "ComfyUI/models/text_encoders/",
+            "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/text_encoders",
+        },
+        {
+            "role": "video_vae",
+            "name": "minimax_h3_video_vae_fp16.safetensors",
+            "destination_hint": "ComfyUI/models/vae/",
+            "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae",
+        },
+        {
+            "role": "audio_vae",
+            "name": "minimax_h3_audio_vae_fp32.safetensors",
+            "destination_hint": "ComfyUI/models/vae/",
+            "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae",
+        },
+        {
+            "role": "lora",
+            "name": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+            "destination_hint": "ComfyUI/models/loras/",
+            "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/loras",
+        },
+    ],
+    "minimax-h3-image-local": [
+        {
+            "role": "diffusion_model",
+            "name": "minimax_h3_image_pruned_int8_convrot.safetensors",
+            "quantization": "INT8 ConvRot",
+            "destination_hint": "ComfyUI/models/diffusion_models/",
+            "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/diffusion_models",
+        },
+        {
+            "role": "text_encoder",
+            "name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "quantization": "NVFP4 AWQ",
+            "destination_hint": "ComfyUI/models/text_encoders/",
+            "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/text_encoders",
+        },
+        {
+            "role": "vae",
+            "name": "minimax_h3_image_vae_fp16.safetensors",
+            "destination_hint": "ComfyUI/models/vae/",
+            "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae",
+        },
+    ],
     "flux2-txt2img": [
         {
             "role": "diffusion_model",
