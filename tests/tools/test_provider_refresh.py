@@ -605,6 +605,37 @@ def test_gemini_tts_keeps_client_alive_during_request(monkeypatch, tmp_path):
     assert out.read_bytes() == b"RIFFwav"
 
 
+def test_gemini_tts_pins_v1beta_only_for_api_key_backend(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import tools.google_credentials as creds
+
+    seen = []
+
+    class Client:
+        class interactions:
+            @staticmethod
+            def create(**request):
+                return SimpleNamespace(output_audio=SimpleNamespace(data=b"RIFFwav"))
+
+    def fake_get_client(http_options=None, **kwargs):
+        seen.append(http_options)
+        return Client()
+
+    monkeypatch.setattr(creds, "get_genai_client", fake_get_client)
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
+
+    out1 = tmp_path / "api_key.wav"
+    assert GeminiTTS().execute({"text": "Hi", "output_path": str(out1)}).success
+    assert seen[-1] == {"api_version": "v1beta"}
+
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    out2 = tmp_path / "vertex.wav"
+    assert GeminiTTS().execute({"text": "Hi", "output_path": str(out2)}).success
+    assert seen[-1] is None
+
+
 def test_unknown_price_preflight_is_not_free(monkeypatch):
     monkeypatch.setenv("FAL_KEY", "test")
     result = WanFalVideo().dry_run({"prompt": "Clouds"})

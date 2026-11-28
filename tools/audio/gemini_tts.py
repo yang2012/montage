@@ -140,7 +140,9 @@ class GeminiTTS(BaseTool):
             if inputs.get("operation") == "list_voices":
                 from tools.provider_jobs import request_json
 
-                key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+                key = (os.getenv("GOOGLE_API_KEY") or "").strip() or (
+                    os.getenv("GEMINI_API_KEY") or ""
+                ).strip()
                 if not key:
                     raise ValueError(
                         "Voice library discovery requires a Gemini API key"
@@ -168,11 +170,14 @@ class GeminiTTS(BaseTool):
             # 404s with "Model 'gemini-3.8-flash-tts' not found". v1alpha is
             # rejected outright ("API version v1alpha is deprecated").
             # Vertex AI has its own version scheme, so leave that path alone.
-            _vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in (
+            _vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower() in (
                 "true",
                 "1",
-            ) or os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
-            _api_key_mode = bool(os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")) and not _vertex
+            ) or os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE", "").strip().lower() in ("true", "1")
+            _api_key = (os.environ.get("GOOGLE_API_KEY") or "").strip() or (
+                os.environ.get("GEMINI_API_KEY") or ""
+            ).strip()
+            _api_key_mode = bool(_api_key) and not _vertex
             client = get_genai_client(
                 http_options={"api_version": "v1beta"} if _api_key_mode else None
             )

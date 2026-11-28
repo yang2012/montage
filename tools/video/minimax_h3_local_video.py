@@ -63,19 +63,29 @@ FRAMES = 209
 FPS = 24
 DURATION_SEC = FRAMES / FPS  # 8.708333...
 
-# Node ids in the bundled graph. These are the only templated nodes; every
-# other node (loaders, LoRA, sigma shift, attention backend) is fixed wiring.
+# Node ids in the bundled graph. Custom API-format exports of the same H3
+# ref2va graph may use plain numeric ids instead of ``r2_*``, so _resolve_nodes
+# falls back to class_type lookup when workflow_path is supplied.
 _NODE_PROMPT = "r2_8"
 _NODE_SEED = "r2_12"
 _NODE_IMAGE = "r2_18"
 _OUTPUT_NODE = "r2_17"  # SaveVideo
 
 _REQUIRED_MODELS = [item["name"] for item in BUNDLED_MODEL_STACKS[_STACK_KEY]]
+_REQUIRED_NODES = (
+    "MiniMaxH3ReferenceToVideo",
+    "MiniMaxH3SigmaShift",
+    "ModelAttentionBackend",
+    "VAEDecodeAudio",
+    "CreateVideo",
+    "SaveVideo",
+)
+_SUPPORTED_OPERATIONS = frozenset({"image_to_video", "reference_to_video"})
 
 
 class MinimaxH3LocalVideo(BaseTool):
     name = "minimax_h3_local_video"
-    version = "0.1.0"
+    version = "0.1.1"
     tier = ToolTier.GENERATE
     capability = "video_generation"
     provider = "comfyui"
@@ -84,6 +94,8 @@ class MinimaxH3LocalVideo(BaseTool):
     determinism = Determinism.SEEDED
     runtime = ToolRuntime.LOCAL_GPU
 
+    dependencies = []
+    setup_offer = COMFYUI_SETUP_OFFER
     install_instructions = (
         "Point COMFYUI_SERVER_URL (or COMFYUI_VIDEO_SERVER_URL) at a ComfyUI "
         "instance with the MiniMax H3 ref2va open weights, then confirm the "
@@ -95,8 +107,11 @@ class MinimaxH3LocalVideo(BaseTool):
 
     capabilities = ["image_to_video", "reference_to_video", "native_audio", "local_generation"]
     supports = {
+        "image_to_video": True,
+        "reference_to_video": True,
         "reference_image": True,
         "native_audio": True,
+        "seed": True,
         "offline": True,
         "local_gpu": True,
         "text_to_video": False,
@@ -105,12 +120,15 @@ class MinimaxH3LocalVideo(BaseTool):
         "fps": FPS,
         "custom_output_node": False,
     }
+    fallback = "minimax_video"
+    fallback_tools = ["minimax_video", "minimax_fal_video", "comfyui_video", "gemini_omni_video"]
     best_for = [
         "Cinematic shots that need real generated motion plus diegetic audio",
         "Filling a motion-required beat when no source footage exists",
         "Zero-cost iteration on a local GPU instead of paying per clip",
     ]
     not_good_for = [
+        "Text-to-video without a reference still (generate a still first)",
         "Any duration other than 8.708s per shot (cut the 209 frames instead)",
         "Vertical or square deliverables — this recipe is fixed at 1024x576",
         "On-screen dialogue or lip-sync — this graph has no audio reference input",
@@ -130,7 +148,7 @@ class MinimaxH3LocalVideo(BaseTool):
 
     input_schema = {
         "type": "object",
-        "required": ["prompt", "reference_image_path"],
+        "required": ["prompt"],
         "properties": {
             "prompt": {
                 "type": "string",
@@ -142,9 +160,28 @@ class MinimaxH3LocalVideo(BaseTool):
                     "the picture."
                 ),
             },
+            "operation": {
+                "type": "string",
+                "enum": ["image_to_video", "reference_to_video"],
+                "default": "reference_to_video",
+            },
             "reference_image_path": {
                 "type": "string",
                 "description": "Local still used as the appearance reference (uploaded to ComfyUI)",
+            },
+            "reference_image_paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Single-item alias accepted from video_selector reference_to_video calls",
+            },
+            "aspect_ratio": {
+                "type": "string",
+                "default": "16:9",
+                "description": "Must be '16:9' (the bundled recipe is fixed at 1024x576).",
+            },
+            "duration": {
+                "type": ["number", "string"],
+                "description": "Optional duration check; anything outside ~8.7s raises instead of resampling.",
             },
             "output_path": {"type": "string", "description": "Destination MP4 path"},
             "seed": {
@@ -202,6 +239,16 @@ class MinimaxH3LocalVideo(BaseTool):
 
     def __init__(self) -> None:
         self._client = ComfyUIClient(capability="video")
+        self._last_progress_log = 0.0
+
+    def _log_progress(self, data: dict[str, Any]) -> None:
+        now = time.monotonic()
+        if now - self._last_progress_log < 10:
+            return
+        self._last_progress_log = now
+        value, max_value = data.get("value"), data.get("max")
+        if value is not None and max_value:
+            print(f"[minimax_h3_local_video] step {value}/{max_value}")
 
     # ------------------------------------------------------------------
     # Availability
@@ -210,10 +257,33 @@ class MinimaxH3LocalVideo(BaseTool):
     def get_status(self) -> ToolStatus:
         if not self._client.is_available():
             return ToolStatus.UNAVAILABLE
-        _, missing = self._client.check_models(_REQUIRED_MODELS)
-        if missing:
+        _, missing_models = self._client.check_models(_REQUIRED_MODELS)
+        if missing_models:
+            return ToolStatus.DEGRADED
+        _, missing_nodes = self._client.check_nodes(_REQUIRED_NODES)
+        if missing_nodes:
             return ToolStatus.DEGRADED
         return ToolStatus.AVAILABLE
+
+    def operation_statuses(self) -> dict[str, str]:
+        status = self.get_status().value
+        return {
+            "text_to_video": "unavailable",
+            "image_to_video": status,
+            "reference_to_video": status,
+        }
+
+    def is_operation_available(self, operation: str) -> bool:
+        if operation not in _SUPPORTED_OPERATIONS:
+            return False
+        return self.get_status() == ToolStatus.AVAILABLE
+
+    def get_info(self) -> dict[str, Any]:
+        info = super().get_info()
+        info["setup_offer"] = self.setup_offer
+        info["bundled_model_stack"] = BUNDLED_MODEL_STACKS[_STACK_KEY]
+        info["operation_statuses"] = self.operation_statuses()
+        return info
 
     def check_dependencies(self) -> None:
         if not shutil.which("ffprobe"):
@@ -242,26 +312,65 @@ class MinimaxH3LocalVideo(BaseTool):
     # Execution
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _find_node_by_class(workflow: dict[str, Any], preferred_id: str, class_type: str) -> str | None:
+        if preferred_id in workflow and workflow[preferred_id].get("class_type") == class_type:
+            return preferred_id
+        if preferred_id in workflow and not workflow[preferred_id].get("class_type"):
+            return preferred_id
+        matches = [
+            node_id
+            for node_id, node in workflow.items()
+            if isinstance(node, dict) and node.get("class_type") == class_type
+        ]
+        return matches[0] if len(matches) == 1 else None
+
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
         started = time.time()
         prompt = str(inputs.get("prompt") or "").strip()
-        if not prompt:
+        resume_id = inputs.get("resume_prompt_id")
+        if not prompt and not resume_id:
             return ToolResult(success=False, error="prompt is required")
 
-        reference = inputs.get("reference_image_path")
-        if not reference:
+        requested_op = inputs.get("operation")
+        if requested_op and requested_op not in _SUPPORTED_OPERATIONS:
             return ToolResult(
                 success=False,
                 error=(
-                    "reference_image_path is required — the ref2va graph conditions on one "
-                    "still. Generate one with minimax_h3_local_image (or any image tool) first."
+                    f"minimax_h3_local_video does not support operation={requested_op!r}; "
+                    "it is a reference-conditioned (image_to_video / reference_to_video) recipe. "
+                    "Generate a reference still first with image_selector or minimax_h3_local_image."
                 ),
             )
-        ref_path = Path(str(reference))
-        if not ref_path.is_file():
-            return ToolResult(success=False, error=f"reference image not found: {ref_path}")
 
-        # Recipe is fixed; refuse rather than coerce.
+        # Recipe is fixed; refuse rather than coerce, including selector-level hints.
+        aspect_ratio = inputs.get("aspect_ratio")
+        if aspect_ratio is not None and str(aspect_ratio) != "16:9":
+            return ToolResult(
+                success=False,
+                error=(
+                    f"the bundled H3 ref2va recipe is fixed at 16:9 "
+                    f"({GEOMETRY[0]}x{GEOMETRY[1]}); got aspect_ratio={aspect_ratio!r}. "
+                    "Crop in edit or explicitly select a cloud provider for non-16:9."
+                ),
+            )
+
+        raw_duration = inputs.get("duration")
+        if raw_duration is not None and str(raw_duration).strip() != "":
+            try:
+                dur_val = float(raw_duration)
+            except (TypeError, ValueError):
+                return ToolResult(success=False, error=f"invalid duration: {raw_duration!r}")
+            if abs(dur_val - DURATION_SEC) > 0.5:
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"the bundled H3 ref2va recipe is fixed at {FRAMES} frames "
+                        f"({DURATION_SEC:.3f}s); got duration={raw_duration!r}. "
+                        "Omit duration to shoot 209 frames and trim in the edit stage."
+                    ),
+                )
+
         width = int(inputs.get("width", GEOMETRY[0]))
         height = int(inputs.get("height", GEOMETRY[1]))
         length = int(inputs.get("length", FRAMES))
@@ -283,6 +392,36 @@ class MinimaxH3LocalVideo(BaseTool):
                 ),
             )
 
+        reference = inputs.get("reference_image_path")
+        ref_list = inputs.get("reference_image_paths")
+        if not reference and isinstance(ref_list, list):
+            if len(ref_list) > 1:
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"the bundled H3 ref2va recipe accepts exactly 1 reference image; "
+                        f"got {len(ref_list)} in reference_image_paths."
+                    ),
+                )
+            if len(ref_list) == 1:
+                reference = ref_list[0]
+
+        ref_path: Path | None = None
+        if not resume_id:
+            if not reference:
+                return ToolResult(
+                    success=False,
+                    error=(
+                        "reference_image_path is required — the ref2va graph conditions on one "
+                        "still. Generate one with minimax_h3_local_image (or image_selector) first."
+                    ),
+                )
+            ref_path = Path(str(reference))
+            if not ref_path.is_file():
+                return ToolResult(success=False, error=f"reference image not found: {ref_path}")
+        elif reference:
+            ref_path = Path(str(reference))
+
         if not self._client.is_available():
             return ToolResult(
                 success=False,
@@ -290,17 +429,28 @@ class MinimaxH3LocalVideo(BaseTool):
                 data={"setup_offer": COMFYUI_SETUP_OFFER},
             )
 
-        _, missing = self._client.check_models(_REQUIRED_MODELS)
-        if missing:
-            payload = self.missing_models()
-            return ToolResult(
-                success=False,
-                data=payload,
-                error=(
-                    "ComfyUI is running but the H3 ref2va weights are missing: "
-                    f"{', '.join(missing)}. See data.missing_models for destinations."
-                ),
-            )
+        if not resume_id:
+            _, missing = self._client.check_models(_REQUIRED_MODELS)
+            if missing:
+                payload = self.missing_models()
+                return ToolResult(
+                    success=False,
+                    data=payload,
+                    error=(
+                        "ComfyUI is running but the H3 ref2va weights are missing: "
+                        f"{', '.join(missing)}. See data.missing_models for destinations."
+                    ),
+                )
+            _, missing_nodes = self._client.check_nodes(_REQUIRED_NODES)
+            if missing_nodes:
+                return ToolResult(
+                    success=False,
+                    data={"missing_nodes": missing_nodes, "setup_offer": COMFYUI_SETUP_OFFER},
+                    error=(
+                        "ComfyUI is running but missing required MiniMax H3 nodes: "
+                        f"{', '.join(missing_nodes)}. Update ComfyUI to a build with MiniMax H3 support."
+                    ),
+                )
 
         seed = inputs.get("seed")
         if seed is None:
@@ -312,40 +462,71 @@ class MinimaxH3LocalVideo(BaseTool):
 
         final_prompt = prompt
         augmented = False
-        if inputs.get("ensure_picture_token", True) and "<Picture" not in final_prompt:
+        if final_prompt and inputs.get("ensure_picture_token", True) and "<Picture" not in final_prompt:
             final_prompt = f"<Picture 1> {final_prompt}"
             augmented = True
 
         workflow_path = inputs.get("workflow_path")
         workflow_file = Path(str(workflow_path)) if workflow_path else _BUNDLED
-        output_node = str(inputs.get("output_node") or _OUTPUT_NODE)
         try:
             template = ComfyUIClient.load_workflow(workflow_file)
         except OSError as exc:
             return ToolResult(success=False, error=f"could not read workflow {workflow_file}: {exc}")
 
+        output_node = str(
+            inputs.get("output_node")
+            or self._find_node_by_class(template, _OUTPUT_NODE, "SaveVideo")
+            or _OUTPUT_NODE
+        )
+
         try:
-            image_name = self._client.upload_image(ref_path, ref_path.name)
-            workflow = ComfyUIClient.patch_workflow(
-                template,
-                {
-                    _NODE_PROMPT: {
-                        "prompt": final_prompt,
-                        "width": width,
-                        "height": height,
-                        "length": length,
+            if resume_id:
+                workflow = template
+            else:
+                node_prompt = self._find_node_by_class(template, _NODE_PROMPT, "MiniMaxH3ReferenceToVideo")
+                node_seed = self._find_node_by_class(template, _NODE_SEED, "RandomNoise")
+                node_image = self._find_node_by_class(template, _NODE_IMAGE, "LoadImage")
+                missing_slots = [
+                    label
+                    for label, nid in (
+                        ("MiniMaxH3ReferenceToVideo", node_prompt),
+                        ("RandomNoise", node_seed),
+                        ("LoadImage", node_image),
+                    )
+                    if not nid
+                ]
+                if missing_slots:
+                    return ToolResult(
+                        success=False,
+                        error=(
+                            f"workflow {workflow_file.name} does not expose a unique "
+                            f"{', '.join(missing_slots)} node to inject prompt/seed/reference image."
+                        ),
+                    )
+                assert ref_path is not None
+                assert node_prompt and node_seed and node_image
+                image_name = self._client.upload_image(ref_path, ref_path.name)
+                workflow = ComfyUIClient.patch_workflow(
+                    template,
+                    {
+                        node_prompt: {
+                            "prompt": final_prompt,
+                            "width": width,
+                            "height": height,
+                            "length": length,
+                        },
+                        node_seed: {"noise_seed": seed},
+                        node_image: {"image": image_name},
                     },
-                    _NODE_SEED: {"noise_seed": seed},
-                    _NODE_IMAGE: {"image": image_name},
-                },
-            )
+                )
             paths = self._client.generate(
                 workflow,
                 output_node=output_node,
                 dest=output_path,
                 timeout=int(inputs.get("timeout_seconds", 3600)),
                 interval=5,
-                resume_prompt_id=inputs.get("resume_prompt_id"),
+                resume_prompt_id=resume_id,
+                on_progress=self._log_progress,
             )
         except ComfyUIError as exc:
             hint = (
@@ -391,7 +572,7 @@ class MinimaxH3LocalVideo(BaseTool):
             "fps": FPS,
             "duration_seconds": round(float(facts.get("duration_seconds", DURATION_SEC)), 4),
             "native_audio": self._has_audio_stream(paths[0]),
-            "reference_image": str(ref_path),
+            "reference_image": str(ref_path) if ref_path else None,
             "workflow_provenance": {
                 "workflow": workflow_file.name,
                 "workflow_hash": workflow_hash(workflow),

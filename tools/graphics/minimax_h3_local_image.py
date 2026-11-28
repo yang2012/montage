@@ -46,11 +46,20 @@ _NODE_SAMPLER = "7"
 _OUTPUT_NODE = "9"  # SaveImage
 
 _REQUIRED_MODELS = [item["name"] for item in BUNDLED_MODEL_STACKS[_STACK_KEY]]
+_REQUIRED_NODES = ("MiniMaxH3ImageConditioning",)
+_ASPECT_RATIO_GEOMETRIES: dict[str, tuple[int, int]] = {
+    "16:9": (1024, 576),
+    "9:16": (576, 1024),
+    "1:1": (1024, 1024),
+    "4:3": (1024, 768),
+    "3:4": (768, 1024),
+    "21:9": (1344, 576),
+}
 
 
 class MinimaxH3LocalImage(BaseTool):
     name = "minimax_h3_local_image"
-    version = "0.1.0"
+    version = "0.1.1"
     tier = ToolTier.GENERATE
     capability = "image_generation"
     provider = "comfyui"
@@ -59,6 +68,8 @@ class MinimaxH3LocalImage(BaseTool):
     determinism = Determinism.SEEDED
     runtime = ToolRuntime.LOCAL_GPU
 
+    dependencies = []
+    setup_offer = COMFYUI_SETUP_OFFER
     install_instructions = (
         "Point COMFYUI_SERVER_URL (or COMFYUI_IMAGE_SERVER_URL) at a ComfyUI "
         "instance with the MiniMax H3-Image open weights, then confirm the model "
@@ -71,10 +82,15 @@ class MinimaxH3LocalImage(BaseTool):
     supports = {
         "reference_image": False,
         "native_audio": False,
+        "seed": True,
+        "custom_size": True,
+        "aspect_ratio": True,
         "offline": True,
         "local_gpu": True,
         "flexible_geometry": True,
     }
+    fallback = "flux_image"
+    fallback_tools = ["flux_image", "comfyui_image", "google_imagen", "openai_image"]
     best_for = [
         "Reference stills for minimax_h3_local_video (same weight family, same prompt style)",
         "Local key art or look development with zero API cost",
@@ -87,7 +103,7 @@ class MinimaxH3LocalImage(BaseTool):
 
     input_schema = {
         "type": "object",
-        "required": ["prompt", "output_path"],
+        "required": ["prompt"],
         "properties": {
             "prompt": {
                 "type": "string",
@@ -97,7 +113,15 @@ class MinimaxH3LocalImage(BaseTool):
                     "negatives."
                 ),
             },
-            "output_path": {"type": "string", "description": "Destination PNG path"},
+            "output_path": {
+                "type": "string",
+                "description": "Destination PNG path (defaults to h3_local_image_<seed>.png)",
+            },
+            "aspect_ratio": {
+                "type": "string",
+                "enum": list(_ASPECT_RATIO_GEOMETRIES.keys()),
+                "description": "Aspect ratio preset (multiples of 32) used when width/height are omitted",
+            },
             "width": {"type": "integer", "default": 1024},
             "height": {"type": "integer", "default": 576},
             "seed": {
@@ -115,12 +139,24 @@ class MinimaxH3LocalImage(BaseTool):
         },
     }
 
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "output": {"type": "string"},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "seed": {"type": "integer"},
+            "model": {"type": "string"},
+            "workflow_provenance": {"type": "object"},
+        },
+    }
+
     resource_profile = ResourceProfile(
         cpu_cores=2, ram_mb=16384, vram_mb=16000, disk_mb=512, network_required=False
     )
     retry_policy = RetryPolicy(max_retries=0)
     idempotency_key_fields = [
-        "prompt", "width", "height", "seed", "steps", "cfg", "sampler", "scheduler", "workflow_path",
+        "prompt", "aspect_ratio", "width", "height", "seed", "steps", "cfg", "sampler", "scheduler", "workflow_path",
     ]
     side_effects = ["writes a PNG to output_path", "runs GPU work on the ComfyUI host"]
     user_visible_verification = [
@@ -136,9 +172,32 @@ class MinimaxH3LocalImage(BaseTool):
         _, missing = self._client.check_models(_REQUIRED_MODELS)
         if missing:
             return ToolStatus.DEGRADED
+        _, missing_nodes = self._client.check_nodes(_REQUIRED_NODES)
+        if missing_nodes:
+            return ToolStatus.DEGRADED
         return ToolStatus.AVAILABLE
 
+    def get_info(self) -> dict[str, Any]:
+        info = super().get_info()
+        info["setup_offer"] = self.setup_offer
+        info["bundled_model_stack"] = BUNDLED_MODEL_STACKS[_STACK_KEY]
+        return info
+
+    def missing_models(self) -> dict[str, Any]:
+        """Structured setup payload for absent H3-Image weights."""
+        _, missing = self._client.check_models(_REQUIRED_MODELS)
+        return missing_models_payload(
+            missing,
+            workflow_key=_STACK_KEY,
+            workflow_name=_BUNDLED.name,
+            operation="text_to_image",
+        )
+
     def check_dependencies(self) -> None:
+        try:
+            import PIL.Image  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError("Pillow is required to verify generated images") from exc
         if not self._client.is_available():
             raise RuntimeError(self._client.unavailable_reason())
 
@@ -149,21 +208,49 @@ class MinimaxH3LocalImage(BaseTool):
         # Measured 2-9s for a 1024x576 / 6-step still on a warm GB10 box.
         return 15.0
 
+    @staticmethod
+    def _find_node_by_class(workflow: dict[str, Any], preferred_id: str, class_type: str) -> str | None:
+        if preferred_id in workflow and workflow[preferred_id].get("class_type") == class_type:
+            return preferred_id
+        if preferred_id in workflow and not workflow[preferred_id].get("class_type"):
+            return preferred_id
+        matches = [
+            node_id
+            for node_id, node in workflow.items()
+            if isinstance(node, dict) and node.get("class_type") == class_type
+        ]
+        return matches[0] if len(matches) == 1 else None
+
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
         started = time.time()
         prompt = str(inputs.get("prompt") or "").strip()
-        if not prompt:
+        resume_id = inputs.get("resume_prompt_id")
+        if not prompt and not resume_id:
             return ToolResult(success=False, error="prompt is required")
-        output_path = inputs.get("output_path")
-        if not output_path:
-            return ToolResult(success=False, error="output_path is required")
 
-        width = int(inputs.get("width", 1024))
-        height = int(inputs.get("height", 576))
+        aspect_ratio = inputs.get("aspect_ratio")
+        default_w, default_h = 1024, 576
+        if aspect_ratio is not None:
+            ratio_key = str(aspect_ratio)
+            if ratio_key not in _ASPECT_RATIO_GEOMETRIES:
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"unsupported aspect_ratio={aspect_ratio!r}; expected one of "
+                        f"{list(_ASPECT_RATIO_GEOMETRIES.keys())}"
+                    ),
+                )
+            default_w, default_h = _ASPECT_RATIO_GEOMETRIES[ratio_key]
+
+        width = int(inputs.get("width", default_w))
+        height = int(inputs.get("height", default_h))
         if width % 32 or height % 32:
             return ToolResult(
                 success=False,
-                error=f"width/height must be multiples of 32; got {width}x{height}",
+                error=(
+                    f"width/height must be multiples of 32; got {width}x{height} "
+                    "(for 16:9 use 1024x576 or 1920x1088)"
+                ),
             )
         if not (256 <= width <= 2048 and 256 <= height <= 2048):
             return ToolResult(
@@ -178,21 +265,27 @@ class MinimaxH3LocalImage(BaseTool):
                 data={"setup_offer": COMFYUI_SETUP_OFFER},
             )
 
-        _, missing = self._client.check_models(_REQUIRED_MODELS)
-        if missing:
-            return ToolResult(
-                success=False,
-                data=missing_models_payload(
-                    missing,
-                    workflow_key=_STACK_KEY,
-                    workflow_name=_BUNDLED.name,
-                    operation="text_to_image",
-                ),
-                error=(
-                    "ComfyUI is running but the H3-Image weights are missing: "
-                    f"{', '.join(missing)}. See data.missing_models for destinations."
-                ),
-            )
+        if not resume_id:
+            _, missing = self._client.check_models(_REQUIRED_MODELS)
+            if missing:
+                return ToolResult(
+                    success=False,
+                    data=self.missing_models(),
+                    error=(
+                        "ComfyUI is running but the H3-Image weights are missing: "
+                        f"{', '.join(missing)}. See data.missing_models for destinations."
+                    ),
+                )
+            _, missing_nodes = self._client.check_nodes(_REQUIRED_NODES)
+            if missing_nodes:
+                return ToolResult(
+                    success=False,
+                    data={"missing_nodes": missing_nodes, "setup_offer": COMFYUI_SETUP_OFFER},
+                    error=(
+                        "ComfyUI is running but missing required MiniMax H3-Image nodes: "
+                        f"{', '.join(missing_nodes)}. Update ComfyUI to a build with MiniMax H3 support."
+                    ),
+                )
 
         seed = inputs.get("seed")
         if seed is None:
@@ -203,37 +296,65 @@ class MinimaxH3LocalImage(BaseTool):
         sampler = str(inputs.get("sampler", "euler"))
         scheduler = str(inputs.get("scheduler", "simple"))
 
+        output_path = inputs.get("output_path") or f"h3_local_image_{seed}.png"
         dest = Path(str(output_path))
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         workflow_file = Path(str(inputs["workflow_path"])) if inputs.get("workflow_path") else _BUNDLED
-        output_node = str(inputs.get("output_node") or _OUTPUT_NODE)
         try:
             template = ComfyUIClient.load_workflow(workflow_file)
         except OSError as exc:
             return ToolResult(success=False, error=f"could not read workflow {workflow_file}: {exc}")
 
+        output_node = str(
+            inputs.get("output_node")
+            or self._find_node_by_class(template, _OUTPUT_NODE, "SaveImage")
+            or _OUTPUT_NODE
+        )
+
         try:
-            workflow = ComfyUIClient.patch_workflow(
-                template,
-                {
-                    _NODE_CONDITION: {"prompt": prompt, "width": width, "height": height},
-                    _NODE_SAMPLER: {
-                        "seed": seed,
-                        "steps": steps,
-                        "cfg": cfg,
-                        "sampler_name": sampler,
-                        "scheduler": scheduler,
+            if resume_id:
+                workflow = template
+            else:
+                node_cond = self._find_node_by_class(template, _NODE_CONDITION, "MiniMaxH3ImageConditioning")
+                node_sampler = self._find_node_by_class(template, _NODE_SAMPLER, "KSampler")
+                missing_slots = [
+                    label
+                    for label, nid in (
+                        ("MiniMaxH3ImageConditioning", node_cond),
+                        ("KSampler", node_sampler),
+                    )
+                    if not nid
+                ]
+                if missing_slots:
+                    return ToolResult(
+                        success=False,
+                        error=(
+                            f"workflow {workflow_file.name} does not expose a unique "
+                            f"{', '.join(missing_slots)} node to inject prompt/sampler settings."
+                        ),
+                    )
+                assert node_cond and node_sampler
+                workflow = ComfyUIClient.patch_workflow(
+                    template,
+                    {
+                        node_cond: {"prompt": prompt, "width": width, "height": height},
+                        node_sampler: {
+                            "seed": seed,
+                            "steps": steps,
+                            "cfg": cfg,
+                            "sampler_name": sampler,
+                            "scheduler": scheduler,
+                        },
                     },
-                },
-            )
+                )
             paths = self._client.generate(
                 workflow,
                 output_node=output_node,
                 dest=dest,
                 timeout=int(inputs.get("timeout_seconds", 600)),
                 interval=2,
-                resume_prompt_id=inputs.get("resume_prompt_id"),
+                resume_prompt_id=resume_id,
             )
         except ComfyUIError as exc:
             hint = (

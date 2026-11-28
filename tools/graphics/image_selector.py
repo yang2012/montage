@@ -244,12 +244,21 @@ class ImageSelector(BaseTool):
         return [t.name for t in self._providers()]
 
     @property
-    def provider_matrix(self) -> dict[str, dict[str, str]]:
+    def provider_matrix(self) -> dict[str, dict[str, Any]]:
         """Built at runtime from each provider's best_for field."""
-        matrix = {}
+        matrix: dict[str, dict[str, Any]] = {}
         for tool in self._providers():
             strength = ", ".join(tool.best_for) if tool.best_for else tool.name
-            matrix[tool.provider] = {"tool": tool.name, "strength": strength}
+            if tool.provider in matrix:
+                prev = matrix[tool.provider]
+                prev_tools = prev.get("tools") or [prev["tool"]]
+                matrix[tool.provider] = {
+                    "tool": prev["tool"],
+                    "tools": [*prev_tools, tool.name],
+                    "strength": f"{prev['strength']}; {strength}",
+                }
+            else:
+                matrix[tool.provider] = {"tool": tool.name, "strength": strength}
         return matrix
 
     def get_status(self) -> ToolStatus:
@@ -405,14 +414,17 @@ class ImageSelector(BaseTool):
         candidates = self._filter_candidates(inputs, candidates)
 
         # Workspace-level default, mirroring video_selector's VIDEO_GEN_LOCAL_MODEL.
-        # An explicit preferred_provider still wins; this only replaces "auto".
-        env_hint = os.environ.get("IMAGE_GEN_LOCAL_MODEL", "").lower()
-        env_map = {
-            "minimax-h3-local": "comfyui",
-            "h3-local": "comfyui",
+        # Pinning by exact tool name prevents comfyui_image (FLUX.2) from shadowing
+        # minimax_h3_local_image when both share provider="comfyui". An explicit
+        # preferred_provider or preferred_tool still wins; this only replaces "auto".
+        env_hint = os.environ.get("IMAGE_GEN_LOCAL_MODEL", "").strip().lower()
+        env_tool_map = {
+            "minimax-h3-local": "minimax_h3_local_image",
+            "h3-local": "minimax_h3_local_image",
         }
-        if preferred == "auto" and env_hint in env_map:
-            preferred = env_map[env_hint]
+        pinned_tool_name: str | None = None
+        if preferred == "auto" and not inputs.get("preferred_tool") and env_hint in env_tool_map:
+            pinned_tool_name = env_tool_map[env_hint]
 
         rankings = rank_providers(candidates, task_context)
 
@@ -420,6 +432,13 @@ class ImageSelector(BaseTool):
         for tool in candidates:
             if tool.name not in tool_by_name and self._tool_selectable(tool, inputs):
                 tool_by_name[tool.name] = tool
+
+        if pinned_tool_name and pinned_tool_name in tool_by_name:
+            pinned_score = next(
+                (s for s in rankings if getattr(s, "tool_name", None) == pinned_tool_name),
+                None,
+            )
+            return tool_by_name[pinned_tool_name], pinned_score
 
         if preferred != "auto":
             for score_item in rankings:

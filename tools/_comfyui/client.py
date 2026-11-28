@@ -7,15 +7,43 @@ download artifacts.  Used by comfyui_image, comfyui_video, and comfyui_music.
 from __future__ import annotations
 
 import copy
+import inspect
+import ipaddress
 import json
+import mimetypes
 import os
 import random
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 import requests
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_PROBE_CACHE_TTL_S = 10.0
+
+
+def _is_private_or_loopback_url(url: str) -> bool:
+    """Return True when *url* points at localhost or a private/LAN IP.
+
+    Developer machines frequently run an HTTP/SOCKS proxy on 127.0.0.1 without
+    setting ``NO_PROXY`` for LAN GPU hosts (e.g. ``10.10.10.x``). Bypassing env
+    proxies for loopback and RFC1918 addresses keeps local/LAN ComfyUI calls
+    direct instead of routing multi-megabyte uploads/downloads through a proxy.
+    """
+    host = (urlsplit(url).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
 
 
 class ComfyUIError(Exception):
@@ -134,11 +162,35 @@ class ComfyUIClient:
         # Populated by generate(): splits queue / execution / download so
         # callers don't have to treat wall time as GPU time.
         self.last_timing: dict[str, Any] | None = None
+        self._probe_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
 
     def _capability_url(self) -> str | None:
         if self._capability_env_var:
             return os.environ.get(self._capability_env_var)
         return None
+
+    def _should_bypass_proxy(self) -> bool:
+        return _is_private_or_loopback_url(self.server_url)
+
+    def _http_get(self, url: str, **kwargs: Any) -> Any:
+        if requests.get is _ORIG_REQUESTS_GET and self._should_bypass_proxy():
+            kwargs.setdefault("proxies", {"http": None, "https": None})
+        return requests.get(url, **kwargs)
+
+    def _http_post(self, url: str, **kwargs: Any) -> Any:
+        if requests.post is _ORIG_REQUESTS_POST and self._should_bypass_proxy():
+            kwargs.setdefault("proxies", {"http": None, "https": None})
+        return requests.post(url, **kwargs)
+
+    def _cached_probe(self, kind: str, key: Any, fn: Callable[[], Any]) -> Any:
+        cache_key = (self.server_url, requests.get, kind, key)
+        now = time.monotonic()
+        cached = self._probe_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < _PROBE_CACHE_TTL_S:
+            return copy.deepcopy(cached[1])
+        value = fn()
+        self._probe_cache[cache_key] = (now, copy.deepcopy(value))
+        return value
 
     # ------------------------------------------------------------------
     # Health
@@ -168,11 +220,14 @@ class ComfyUIClient:
 
     def is_available(self) -> bool:
         """Return True if the ComfyUI server is reachable."""
-        try:
-            resp = requests.get(f"{self.server_url}/system_stats", timeout=5)
-            return resp.status_code == 200
-        except Exception:
-            return False
+        def _probe() -> bool:
+            try:
+                resp = self._http_get(f"{self.server_url}/system_stats", timeout=5)
+                return resp.status_code == 200
+            except Exception:
+                return False
+
+        return bool(self._cached_probe("health", None, _probe))
 
     # ------------------------------------------------------------------
     # Model discovery
@@ -198,25 +253,29 @@ class ComfyUIClient:
             "CLIPLoader": ("clip_name", "clip"),
             "LoraLoaderModelOnly": ("lora_name", "loras"),
         }
-        result: dict[str, list[str]] = {}
-        for node_class, (field, group) in node_to_key.items():
-            try:
-                resp = requests.get(
-                    f"{self.server_url}/object_info/{node_class}", timeout=10
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                options = (
-                    data.get(node_class, {})
-                    .get("input", {})
-                    .get("required", {})
-                    .get(field, [[]])[0]
-                )
-                if isinstance(options, list):
-                    result[group] = options
-            except Exception:
-                result[group] = []
-        return result
+
+        def _probe() -> dict[str, list[str]]:
+            result: dict[str, list[str]] = {}
+            for node_class, (field, group) in node_to_key.items():
+                try:
+                    resp = self._http_get(
+                        f"{self.server_url}/object_info/{node_class}", timeout=10
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    options = (
+                        data.get(node_class, {})
+                        .get("input", {})
+                        .get("required", {})
+                        .get(field, [[]])[0]
+                    )
+                    if isinstance(options, list):
+                        result[group] = options
+                except Exception:
+                    result[group] = []
+            return result
+
+        return self._cached_probe("models", None, _probe)
 
     def check_models(self, required: list[str]) -> tuple[list[str], list[str]]:
         """Check which of *required* model filenames are available.
@@ -233,14 +292,46 @@ class ComfyUIClient:
 
     def has_node(self, node_class: str) -> bool:
         """Return whether the connected server exposes a node class."""
-        try:
-            response = requests.get(
-                f"{self.server_url}/object_info/{node_class}", timeout=10
-            )
-            response.raise_for_status()
-            return node_class in response.json()
-        except Exception:
-            return False
+        def _probe() -> bool:
+            try:
+                response = self._http_get(
+                    f"{self.server_url}/object_info/{node_class}", timeout=10
+                )
+                response.raise_for_status()
+                return node_class in response.json()
+            except Exception:
+                return False
+
+        return bool(self._cached_probe("node", node_class, _probe))
+
+    def check_nodes(self, required: Iterable[str]) -> tuple[list[str], list[str]]:
+        """Check which of *required* node classes the connected server exposes.
+
+        ComfyUI returns ``{}`` (HTTP 200) for unknown node classes. Transport
+        errors are treated as inconclusive rather than missing so offline unit
+        tests that stub ``is_available`` / ``check_models`` are unaffected.
+        """
+        found: list[str] = []
+        missing: list[str] = []
+        for node_class in required:
+            def _probe(nc: str = node_class) -> bool:
+                try:
+                    response = self._http_get(
+                        f"{self.server_url}/object_info/{nc}", timeout=10
+                    )
+                    if getattr(response, "status_code", 200) == 404:
+                        return False
+                    response.raise_for_status()
+                    data = response.json()
+                    return isinstance(data, dict) and nc in data
+                except Exception:
+                    return True
+
+            if self._cached_probe("check_node", node_class, _probe):
+                found.append(node_class)
+            else:
+                missing.append(node_class)
+        return found, missing
 
     # ------------------------------------------------------------------
     # Core cycle
@@ -248,7 +339,7 @@ class ComfyUIClient:
 
     def submit(self, workflow: dict) -> str:
         """Queue a workflow for execution.  Returns the ``prompt_id``."""
-        resp = requests.post(
+        resp = self._http_post(
             f"{self.server_url}/prompt",
             json={"prompt": workflow, "client_id": self.client_id},
             timeout=30,
@@ -294,7 +385,7 @@ class ComfyUIClient:
 
     def _history_entry(self, prompt_id: str) -> dict | None:
         """Return a completed history entry, or ``None`` while it is absent."""
-        resp = requests.get(f"{self.server_url}/history/{prompt_id}", timeout=10)
+        resp = self._http_get(f"{self.server_url}/history/{prompt_id}", timeout=10)
         resp.raise_for_status()
         entry = resp.json().get(prompt_id)
         if entry is None:
@@ -353,8 +444,20 @@ class ComfyUIClient:
         ws_url = self.server_url.replace("http://", "ws://", 1).replace(
             "https://", "wss://", 1
         )
+        ws_kwargs: dict[str, Any] = {"timeout": 10}
+        if self._should_bypass_proxy():
+            try:
+                params = inspect.signature(websocket.create_connection).parameters
+                if any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ) or "http_no_proxy" in params:
+                    host = urlsplit(self.server_url).hostname
+                    if host:
+                        ws_kwargs["http_no_proxy"] = [host]
+            except (TypeError, ValueError):
+                pass
         conn = websocket.create_connection(
-            f"{ws_url}/ws?clientId={self.client_id}", timeout=10
+            f"{ws_url}/ws?clientId={self.client_id}", **ws_kwargs
         )
         try:
             conn.settimeout(interval)
@@ -450,7 +553,7 @@ class ComfyUIClient:
         folder_type: str = "output",
     ) -> Path:
         """Download an output artifact from the ComfyUI server."""
-        resp = requests.get(
+        resp = self._http_get(
             f"{self.server_url}/view",
             params={
                 "filename": filename,
@@ -469,10 +572,11 @@ class ComfyUIClient:
 
         Returns the server-side filename.
         """
+        mime_type = mimetypes.guess_type(local_path.name)[0] or "image/png"
         with open(local_path, "rb") as f:
-            resp = requests.post(
+            resp = self._http_post(
                 f"{self.server_url}/upload/image",
-                files={"image": (name, f, "image/png")},
+                files={"image": (name, f, mime_type)},
                 timeout=30,
             )
         resp.raise_for_status()

@@ -48,18 +48,28 @@ For hero/reference-driven work, `quality_tier="production"` is mandatory. Instal
 
 ### Local-first generation default
 
-This workspace is configured to generate **images and video on the local MiniMax H3
-line by default** (`VIDEO_GEN_LOCAL_MODEL=minimax-h3-local`,
-`IMAGE_GEN_LOCAL_MODEL=minimax-h3-local` in `.env`). With those set,
-`video_selector` and `image_selector` route `auto` to
-`minimax_h3_local_video` / `minimax_h3_local_image`; you do not need to pass
-`preferred_tool` on every call.
+When `VIDEO_GEN_LOCAL_MODEL=minimax-h3-local` and
+`IMAGE_GEN_LOCAL_MODEL=minimax-h3-local` are set in `.env`, `image_selector`
+and `video_selector` pin `auto` directly to `minimax_h3_local_image` and
+`minimax_h3_local_video` without needing `preferred_tool` on every call.
 
-An explicit `preferred_provider` still wins, so a cloud provider remains
-reachable when a brief genuinely needs what the local recipe cannot do —
-different geometry, on-screen text, conversational edit, or a duration other
-than 8.708s. Switching away from the local default is a provider change: say so
-and log it (`category: "provider_selection"`), don't let it happen silently.
+**Mandatory two-step workflow for local H3 video:** `minimax_h3_local_video` is
+a **reference-to-video (`ref2va`)** recipe fixed at `1024x576` (`16:9`) and
+`209` frames (`8.708s` @ `24fps`, native audio) — it does **not** support bare
+`text_to_video`. Always:
+
+1. Generate a `16:9` (`1024x576`) reference still first with `image_selector`
+   (or `minimax_h3_local_image`) using a complete English visual description.
+2. Pass that still's local path as `reference_image_path` to `video_selector`
+   (which routes `image_to_video` / `reference_to_video` to
+   `minimax_h3_local_video`), and trim the resulting `209`-frame clip in `edit`.
+
+An explicit `preferred_provider` or `preferred_tool` still overrides the local
+pin, so cloud providers remain reachable when a brief genuinely needs what the
+local recipe cannot do — non-`16:9` geometry, bare `text_to_video`, on-screen
+text, conversational edit, or a clip longer than `8.708s`. Switching away from
+the local default is a provider change: announce it first and log it
+(`category: "provider_selection"`), never let it happen silently.
 
 ### 1. Prioritize Source Selects
 

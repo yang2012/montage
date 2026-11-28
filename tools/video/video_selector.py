@@ -8,6 +8,7 @@ the tool file in tools/video/; no changes to this selector are needed.
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from tools.base_tool import (
     BaseTool,
@@ -327,12 +328,17 @@ class VideoSelector(BaseTool):
     #: one first-frame image and no operation means image_to_video; without this the
     #: call scored as text_to_video and an image-only provider was filtered out
     _FIRST_FRAME_KEYS = ("reference_image_path", "reference_image_url", "image_url")
+    _MULTI_REF_KEYS = ("reference_image_paths", "reference_image_urls")
 
     @classmethod
     def _with_operation(cls, inputs: dict[str, object]) -> dict[str, object]:
-        if inputs.get("operation") or not any(inputs.get(k) for k in cls._FIRST_FRAME_KEYS):
+        if inputs.get("operation"):
             return inputs
-        return {**inputs, "operation": "image_to_video"}
+        if any(inputs.get(k) for k in cls._FIRST_FRAME_KEYS):
+            return {**inputs, "operation": "image_to_video"}
+        if any(inputs.get(k) for k in cls._MULTI_REF_KEYS):
+            return {**inputs, "operation": "reference_to_video"}
+        return inputs
 
     def fallback_tools_for(self, inputs: dict[str, object]) -> list[str]:
         """Input-aware fallback list used during routing.
@@ -351,12 +357,21 @@ class VideoSelector(BaseTool):
         return tools + ["image_selector"]
 
     @property
-    def provider_matrix(self) -> dict[str, dict[str, str]]:
+    def provider_matrix(self) -> dict[str, dict[str, Any]]:
         """Built at runtime from each provider's best_for field."""
-        matrix = {}
+        matrix: dict[str, dict[str, Any]] = {}
         for tool in self._providers():
             strength = ", ".join(tool.best_for) if tool.best_for else tool.name
-            matrix[tool.provider] = {"tool": tool.name, "strength": strength}
+            if tool.provider in matrix:
+                prev = matrix[tool.provider]
+                prev_tools = prev.get("tools") or [prev["tool"]]
+                matrix[tool.provider] = {
+                    "tool": prev["tool"],
+                    "tools": [*prev_tools, tool.name],
+                    "strength": f"{prev['strength']}; {strength}",
+                }
+            else:
+                matrix[tool.provider] = {"tool": tool.name, "strength": strength}
         return matrix
 
     def get_status(self) -> ToolStatus:
@@ -424,6 +439,15 @@ class VideoSelector(BaseTool):
             required = tool.input_schema.get("properties", {})
             if "query" in required and "query" not in adapted:
                 adapted["query"] = adapted.get("prompt", "")
+            # Normalize single-item reference_image_paths for single-image local tools
+            ref_paths = adapted.get("reference_image_paths")
+            if (
+                "reference_image_path" in required
+                and "reference_image_path" not in adapted
+                and isinstance(ref_paths, list)
+                and len(ref_paths) == 1
+            ):
+                adapted["reference_image_path"] = ref_paths[0]
 
         # Auto-resolve reference_image_path to a URL for providers that need it
         if adapted.get("operation") == "image_to_video" and adapted.get(
@@ -482,7 +506,14 @@ class VideoSelector(BaseTool):
             candidates = [tool for tool in candidates if tool.provider in allowed]
         candidates = self._filter_candidates(inputs, candidates)
 
-        env_hint = os.environ.get("VIDEO_GEN_LOCAL_MODEL", "").lower()
+        env_hint = os.environ.get("VIDEO_GEN_LOCAL_MODEL", "").strip().lower()
+        # Tool-level workspace pins disambiguate tools sharing provider="comfyui"
+        # (e.g. minimax_h3_local_video vs WAN 2.2 comfyui_video) and are not
+        # silently overridden by preferred_provider_gap when a cloud API scores higher.
+        env_tool_map = {
+            "minimax-h3-local": "minimax_h3_local_video",
+            "h3-local": "minimax_h3_local_video",
+        }
         env_map = {
             "wan2.2-ti2v-5b": "wan",
             "wan2.2-t2v-a14b": "wan",
@@ -493,14 +524,13 @@ class VideoSelector(BaseTool):
             "ltx2-local": "ltx",
             "cogvideo-5b": "cogvideo",
             "cogvideo-2b": "cogvideo",
-            # Local MiniMax H3 open weights (ComfyUI). Lets a workspace pin
-            # VIDEO_GEN_LOCAL_MODEL=minimax-h3-local to make the local line the
-            # default instead of relying on every caller passing preferred_tool.
-            "minimax-h3-local": "comfyui",
-            "h3-local": "comfyui",
         }
-        if preferred == "auto" and env_hint in env_map:
-            preferred = env_map[env_hint]
+        pinned_tool_name: str | None = None
+        if preferred == "auto" and not inputs.get("preferred_tool"):
+            if env_hint in env_tool_map:
+                pinned_tool_name = env_tool_map[env_hint]
+            elif env_hint in env_map:
+                preferred = env_map[env_hint]
 
         rankings = rank_providers(candidates, task_context)
 
@@ -517,6 +547,13 @@ class VideoSelector(BaseTool):
 
         def _tool_for(score: object) -> BaseTool | None:
             return selectable_by_name.get(getattr(score, "tool_name", None))
+
+        if pinned_tool_name and pinned_tool_name in selectable_by_name:
+            pinned_score = next(
+                (s for s in rankings if getattr(s, "tool_name", None) == pinned_tool_name),
+                None,
+            )
+            return selectable_by_name[pinned_tool_name], pinned_score
 
         # If a preferred provider is explicitly requested, honor it ONLY when its
         # best ranked tool is within a configurable score gap of the overall top.
@@ -640,6 +677,7 @@ class VideoSelector(BaseTool):
                     supports.get("image_to_video")
                     or "image_url" in props
                     or "reference_image_url" in props
+                    or "reference_image_path" in props
                 ):
                     matched_operation = True
                     if self._operation_ready(tool, "image_to_video"):
@@ -650,12 +688,16 @@ class VideoSelector(BaseTool):
                 if (
                     supports.get("reference_to_video")
                     or "reference_image_urls" in props
+                    or "reference_image_paths" in props
                 ):
                     matched_operation = True
-                    filtered.append(tool)
+                    if self._operation_ready(tool, "reference_to_video"):
+                        filtered.append(tool)
                 continue
 
             matched_operation = True
+            if operation == "text_to_video" and supports.get("text_to_video") is False:
+                continue
             if self._operation_ready(tool, str(operation)):
                 filtered.append(tool)
 

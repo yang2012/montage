@@ -197,3 +197,36 @@ def test_execute_without_hooks_strips_image_path_for_text_only_tool(selector):
     assert text_only.last_inputs == {"prompt": "x"}
     # Edit request with no image-capable provider: nothing is selected.
     assert sel.execute(EDIT).success is False
+
+
+def test_local_h3_env_pin_disambiguates_comfyui_and_yields_to_explicit_provider(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("IMAGE_GEN_LOCAL_MODEL", "minimax-h3-local")
+    flux = _PlainTool("comfyui_image", schema_keys=("prompt", "aspect_ratio"))
+    flux.provider = "comfyui"
+    h3 = _PlainTool("minimax_h3_local_image", schema_keys=("prompt", "aspect_ratio"))
+    h3.provider = "comfyui"
+    cloud = _PlainTool("google_imagen", schema_keys=("prompt", "aspect_ratio"))
+    cloud.provider = "google"
+
+    sel = ImageSelector()
+    monkeypatch.setattr(sel, "_providers", lambda: [cloud, flux, h3])
+    # Even when cloud and flux rank ahead of h3, the workspace pin selects minimax_h3_local_image.
+    monkeypatch.setattr(
+        "lib.scoring.rank_providers",
+        lambda candidates, ctx: [_Score(t) for t in candidates],
+    )
+
+    res = sel.execute({"prompt": "harbour", "aspect_ratio": "9:16"})
+    assert res.success, res.error
+    assert res.data["selected_tool"] == "minimax_h3_local_image"
+    assert h3.last_inputs == {"prompt": "harbour", "aspect_ratio": "9:16"}
+
+    # Explicit preferred_provider overrides the workspace pin.
+    res_override = sel.execute({
+        "prompt": "harbour",
+        "preferred_provider": "google",
+    })
+    assert res_override.success, res_override.error
+    assert res_override.data["selected_tool"] == "google_imagen"

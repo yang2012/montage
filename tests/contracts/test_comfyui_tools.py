@@ -22,11 +22,19 @@ from tools.base_tool import (
 from tools.audio.comfyui_music import ComfyUIMusic
 from tools.graphics.comfyui_image import ComfyUIImage
 from tools.graphics.image_selector import ImageSelector
+from tools.graphics.minimax_h3_local_image import MinimaxH3LocalImage
 from tools.tool_registry import ToolRegistry
-from tools.video.video_selector import VideoSelector
 from tools.video.comfyui_video import ComfyUIVideo
+from tools.video.minimax_h3_local_video import MinimaxH3LocalVideo
+from tools.video.video_selector import VideoSelector
 
-TOOLS = [ComfyUIImage, ComfyUIVideo, ComfyUIMusic]
+TOOLS = [
+    ComfyUIImage,
+    ComfyUIVideo,
+    ComfyUIMusic,
+    MinimaxH3LocalImage,
+    MinimaxH3LocalVideo,
+]
 WORKFLOW_DIR = Path(__file__).resolve().parent.parent.parent / "tools" / "_comfyui" / "workflows"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -48,7 +56,7 @@ class TestContract:
         assert tool.capability
         assert tool.provider == "comfyui"
         assert tool.tier == ToolTier.GENERATE
-        assert tool.stability == ToolStability.EXPERIMENTAL
+        assert tool.stability in {ToolStability.EXPERIMENTAL, ToolStability.BETA}
         assert tool.runtime == ToolRuntime.LOCAL_GPU
 
     def test_has_input_schema(self, cls):
@@ -119,6 +127,8 @@ class TestContract:
 
     def test_custom_workflow_schema_requires_output_node_contract(self, cls):
         tool = cls()
+        if not tool.supports.get("custom_workflow"):
+            return
         props = tool.input_schema.get("properties", {})
         assert "workflow_json" in props
         assert "workflow_path" in props
@@ -126,6 +136,8 @@ class TestContract:
 
     def test_custom_workflow_requires_output_node(self, cls):
         tool = cls()
+        if not tool.supports.get("custom_workflow"):
+            return
         result = tool.execute({"prompt": "test", "workflow_json": "{}"})
         assert result.success is False
         assert "output_node" in result.error
@@ -140,6 +152,8 @@ EXPECTED_WORKFLOWS = [
     "wan22-i2v-4step.json",
     "wan22-t2v-4step.json",
     "ace-step-1-t2a.json",
+    "minimax-h3-image-t2i.json",
+    "minimax-h3-ref2va-209.json",
 ]
 
 
@@ -1678,3 +1692,187 @@ class TestComfyUITiming:
         assert timing["comfy_prompt_exec_s"] == 120.0
         assert timing["client_queue_and_poll_s"] == 30.0
         assert timing["wall_s"] >= timing["client_overhead_s"] >= 0
+
+
+class TestComfyUIClientProxyAndCache:
+
+    def test_private_and_loopback_urls_bypass_env_proxy(self):
+        from tools._comfyui.client import _is_private_or_loopback_url
+
+        assert _is_private_or_loopback_url("http://localhost:8188") is True
+        assert _is_private_or_loopback_url("http://127.0.0.1:8188") is True
+        assert _is_private_or_loopback_url("http://10.10.10.2:8197") is True
+        assert _is_private_or_loopback_url("http://192.168.1.50:8188") is True
+        assert _is_private_or_loopback_url("https://comfy.example.com") is False
+
+    def test_probe_cache_deduplicates_repeated_status_checks(self, monkeypatch):
+        from tools._comfyui.client import ComfyUIClient
+
+        calls = {"count": 0}
+
+        def fake_get(url, timeout=None):
+            calls["count"] += 1
+            return type("R", (), {
+                "status_code": 200,
+                "raise_for_status": lambda self: None,
+                "json": lambda self: {},
+            })()
+
+        monkeypatch.setattr("tools._comfyui.client.requests.get", fake_get)
+        client = ComfyUIClient("http://10.10.10.2:8197")
+        assert client.is_available() is True
+        assert client.is_available() is True
+        assert calls["count"] == 1
+
+        # Changing server_url invalidates the cached probe immediately.
+        client.server_url = "http://10.10.10.3:8197"
+        assert client.is_available() is True
+        assert calls["count"] == 2
+
+
+class TestMinimaxH3LocalTools:
+
+    def test_h3_workflows_have_templated_nodes(self):
+        with open(WORKFLOW_DIR / "minimax-h3-image-t2i.json", encoding="utf-8") as f:
+            img_w = json.load(f)
+        assert img_w["5"]["class_type"] == "MiniMaxH3ImageConditioning"
+        assert img_w["7"]["class_type"] == "KSampler"
+        assert img_w["9"]["class_type"] == "SaveImage"
+
+        with open(WORKFLOW_DIR / "minimax-h3-ref2va-209.json", encoding="utf-8") as f:
+            vid_w = json.load(f)
+        assert vid_w["r2_8"]["class_type"] == "MiniMaxH3ReferenceToVideo"
+        assert vid_w["r2_8"]["inputs"]["length"] == 209
+        assert vid_w["r2_12"]["class_type"] == "RandomNoise"
+        assert vid_w["r2_18"]["class_type"] == "LoadImage"
+        assert vid_w["r2_15"]["class_type"] == "VAEDecodeAudio"
+        assert vid_w["r2_17"]["class_type"] == "SaveVideo"
+
+    def test_h3_video_operation_readiness_excludes_text_to_video(self):
+        tool = MinimaxH3LocalVideo()
+        tool._client.is_available = lambda: True
+        tool._client.check_models = lambda required: (list(required), [])
+        tool._client.check_nodes = lambda required: (list(required), [])
+
+        assert tool.get_status() == ToolStatus.AVAILABLE
+        assert tool.is_operation_available("text_to_video") is False
+        assert tool.is_operation_available("image_to_video") is True
+        assert tool.is_operation_available("reference_to_video") is True
+
+    def test_h3_video_degraded_when_custom_nodes_missing(self):
+        tool = MinimaxH3LocalVideo()
+        tool._client.is_available = lambda: True
+        tool._client.check_models = lambda required: (list(required), [])
+        tool._client.check_nodes = lambda required: ([], ["MiniMaxH3ReferenceToVideo"])
+
+        assert tool.get_status() == ToolStatus.DEGRADED
+        assert tool.is_operation_available("image_to_video") is False
+
+    def test_h3_video_enforces_fixed_recipe_on_selector_hints(self, tmp_path):
+        ref = tmp_path / "ref.png"
+        ref.write_bytes(b"png")
+        tool = MinimaxH3LocalVideo()
+
+        assert tool.execute({"prompt": "x", "operation": "text_to_video"}).success is False
+        bad_ratio = tool.execute({
+            "prompt": "x", "reference_image_path": str(ref), "aspect_ratio": "9:16"
+        })
+        assert bad_ratio.success is False
+        assert "16:9" in bad_ratio.error
+
+        bad_dur = tool.execute({
+            "prompt": "x", "reference_image_path": str(ref), "duration": "5"
+        })
+        assert bad_dur.success is False
+        assert "209 frames" in bad_dur.error
+
+        bad_multi = tool.execute({
+            "prompt": "x", "reference_image_paths": [str(ref), str(ref)]
+        })
+        assert bad_multi.success is False
+        assert "1 reference image" in bad_multi.error
+
+    def test_h3_video_resume_skips_reference_upload(self, tmp_path, monkeypatch):
+        tool = MinimaxH3LocalVideo()
+        tool._client.is_available = lambda: True
+        tool._client.upload_image = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("upload_image must not run when resuming")
+        )
+        dest = tmp_path / "resumed.mp4"
+
+        def fake_generate(workflow, output_node, dest, **kw):
+            Path(dest).write_bytes(b"mp4")
+            return [Path(dest)]
+
+        tool._client.generate = fake_generate
+        monkeypatch.setattr(
+            "tools.video.minimax_h3_local_video.probe_output",
+            lambda p: {"video_width": 1024, "video_height": 576, "duration_seconds": 8.708},
+        )
+        monkeypatch.setattr(tool, "_has_audio_stream", lambda p: True)
+
+        res = tool.execute({
+            "output_path": str(dest),
+            "resume_prompt_id": "running-job-1",
+        })
+        assert res.success is True, res.error
+        assert res.data["output"] == str(dest)
+
+    def test_h3_image_defaults_output_path_and_maps_aspect_ratio(self, tmp_path, monkeypatch):
+        from PIL import Image
+
+        monkeypatch.chdir(tmp_path)
+        tool = MinimaxH3LocalImage()
+        tool._client.is_available = lambda: True
+        tool._client.check_models = lambda required: (list(required), [])
+        tool._client.check_nodes = lambda required: (list(required), [])
+        seen = {}
+
+        def fake_generate(workflow, output_node, dest, **kw):
+            seen["cond"] = workflow["5"]["inputs"]
+            Image.new("RGB", (seen["cond"]["width"], seen["cond"]["height"])).save(dest)
+            return [Path(dest)]
+
+        tool._client.generate = fake_generate
+
+        res = tool.execute({"prompt": "a harbour in mist", "aspect_ratio": "9:16", "seed": 42})
+        assert res.success is True, res.error
+        assert seen["cond"]["width"] == 576
+        assert seen["cond"]["height"] == 1024
+        assert Path(res.data["output"]).name == "h3_local_image_42.png"
+
+    def test_h3_image_resolves_numeric_nodes_on_custom_workflow_path(self, tmp_path):
+        from PIL import Image
+
+        custom_wf = {
+            "10": {"class_type": "MiniMaxH3ImageConditioning", "inputs": {"prompt": "", "width": 1024, "height": 576}},
+            "20": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 6, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple"}},
+            "30": {"class_type": "SaveImage", "inputs": {}},
+        }
+        wf_path = tmp_path / "exported_h3_image.json"
+        wf_path.write_text(json.dumps(custom_wf), encoding="utf-8")
+        out_path = tmp_path / "out.png"
+
+        tool = MinimaxH3LocalImage()
+        tool._client.is_available = lambda: True
+        tool._client.check_models = lambda required: (list(required), [])
+        tool._client.check_nodes = lambda required: (list(required), [])
+        seen = {}
+
+        def fake_generate(workflow, output_node, dest, **kw):
+            seen["workflow"] = workflow
+            seen["output_node"] = output_node
+            Image.new("RGB", (1024, 576)).save(dest)
+            return [Path(dest)]
+
+        tool._client.generate = fake_generate
+        res = tool.execute({
+            "prompt": "harbour",
+            "workflow_path": str(wf_path),
+            "output_path": str(out_path),
+            "seed": 7,
+        })
+        assert res.success is True, res.error
+        assert seen["output_node"] == "30"
+        assert seen["workflow"]["10"]["inputs"]["prompt"] == "harbour"
+        assert seen["workflow"]["20"]["inputs"]["seed"] == 7

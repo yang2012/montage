@@ -366,3 +366,85 @@ def test_explicit_operation_is_never_overridden(rankings):
 
 def test_no_image_keeps_text_to_video():
     assert "image_selector" in VideoSelector().fallback_tools_for({"prompt": "x"})
+
+
+# ---------------------------------------------------------------------------
+# Local MiniMax H3 workspace pinning (VIDEO_GEN_LOCAL_MODEL=minimax-h3-local)
+# ---------------------------------------------------------------------------
+
+def test_local_h3_pin_routes_reference_video_and_beats_higher_scored_cloud(
+    rankings, monkeypatch, tmp_path
+):
+    from tools.video.minimax_h3_local_video import MinimaxH3LocalVideo
+
+    monkeypatch.setenv("VIDEO_GEN_LOCAL_MODEL", "minimax-h3-local")
+    h3 = MinimaxH3LocalVideo()
+    monkeypatch.setattr(h3, "get_status", lambda: ToolStatus.AVAILABLE)
+    monkeypatch.setattr(
+        h3,
+        "execute",
+        lambda inp: ToolResult(success=True, data={"output": "local.mp4", "received": dict(inp)}),
+    )
+
+    cloud = _StubTool("seedance_video", "seedance")
+    wan = _StubTool("comfyui_video", "comfyui")
+    # Cloud scores > 0.15 above H3 AND wan shares provider="comfyui" with a higher score;
+    # the workspace tool pin must still pick minimax_h3_local_video when a reference still is passed.
+    rankings.extend([
+        _ScoreStub("seedance_video", "seedance", 0.92),
+        _ScoreStub("comfyui_video", "comfyui", 0.85),
+        _ScoreStub("minimax_h3_local_video", "comfyui", 0.58),
+    ])
+
+    ref = tmp_path / "still.png"
+    ref.write_bytes(b"png")
+    selector = VideoSelector()
+    selector._providers = lambda: [cloud, wan, h3]  # type: ignore[assignment]
+
+    res_i2v = selector.execute({"prompt": "fog drifts", "reference_image_path": str(ref)})
+    assert res_i2v.success, res_i2v.error
+    assert res_i2v.data["selected_tool"] == "minimax_h3_local_video"
+
+    res_ref2v = selector.execute({
+        "prompt": "fog drifts",
+        "operation": "reference_to_video",
+        "reference_image_paths": [str(ref)],
+    })
+    assert res_ref2v.success, res_ref2v.error
+    assert res_ref2v.data["selected_tool"] == "minimax_h3_local_video"
+    assert res_ref2v.data["received"]["reference_image_path"] == str(ref)
+
+
+def test_local_h3_pin_excluded_on_bare_text_to_video_and_yields_to_explicit_provider(
+    rankings, monkeypatch, tmp_path
+):
+    from tools.video.minimax_h3_local_video import MinimaxH3LocalVideo
+
+    monkeypatch.setenv("VIDEO_GEN_LOCAL_MODEL", "minimax-h3-local")
+    h3 = MinimaxH3LocalVideo()
+    monkeypatch.setattr(h3, "get_status", lambda: ToolStatus.AVAILABLE)
+    cloud = _StubTool("gemini_omni_video", "google")
+    rankings.extend([
+        _ScoreStub("minimax_h3_local_video", "comfyui", 0.80),
+        _ScoreStub("gemini_omni_video", "google", 0.75),
+    ])
+
+    selector = VideoSelector()
+    selector._providers = lambda: [h3, cloud]  # type: ignore[assignment]
+
+    # Bare text_to_video must NOT pick minimax_h3_local_video (which requires a reference image).
+    res_t2v = selector.execute({"prompt": "pure text prompt"})
+    assert res_t2v.success, res_t2v.error
+    assert res_t2v.data["selected_tool"] == "gemini_omni_video"
+
+    # Explicit preferred_provider still overrides the workspace pin on image_to_video.
+    ref = tmp_path / "still.png"
+    ref.write_bytes(b"png")
+    monkeypatch.setattr("tools.video._shared.upload_image_fal", lambda *a, **k: "https://u/x.png")
+    res_explicit = selector.execute({
+        "prompt": "override to cloud",
+        "reference_image_path": str(ref),
+        "preferred_provider": "google",
+    })
+    assert res_explicit.success, res_explicit.error
+    assert res_explicit.data["selected_tool"] == "gemini_omni_video"

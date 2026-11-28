@@ -41,14 +41,18 @@ Use these when the request is "one still, then a shot from it". Reach for
 custom-workflow path does not inject prompts, seeds, or reference images, and it
 cannot upload a local file for a `LoadImage` node.
 
-Recipe facts are fixed, not knobs — 8.708s per shot, landscape only, one
-reference image, no audio reference. Ask for another geometry or length and the
-tool raises instead of resampling. Shoot the full 209 frames and cut what you
-need in the edit stage. Record the returned `seed`, `workflow_hash` and the
-reference still, because that triplet plus the prompt is the reproducibility
-contract. Point `COMFYUI_SERVER_URL` (or `COMFYUI_VIDEO_SERVER_URL` /
-`COMFYUI_IMAGE_SERVER_URL`) at the host; `get_status()` stays `degraded` while
-any weight in the stack is missing.
+Recipe facts are fixed, not knobs — 8.708s per shot, landscape `16:9` (`1024x576`)
+only, one reference image, no audio reference. Ask for another geometry,
+`aspect_ratio`, or `duration`/`length` and the tool fails fast instead of
+resampling. Shoot the full 209 frames and cut what you need in the edit stage.
+Record the returned `seed`, `workflow_hash` and the reference still, because
+that triplet plus the prompt is the reproducibility contract. Point
+`COMFYUI_SERVER_URL` (or `COMFYUI_VIDEO_SERVER_URL` /
+`COMFYUI_IMAGE_SERVER_URL`) at the host; set `VIDEO_GEN_LOCAL_MODEL=minimax-h3-local`
+and `IMAGE_GEN_LOCAL_MODEL=minimax-h3-local` to make `video_selector` (when
+`reference_image_path` is supplied) and `image_selector` default to the bundled
+local H3 tools. `get_status()` stays `degraded` while any weight or required
+node in the stack is missing.
 
 ## Operations and prompting
 
