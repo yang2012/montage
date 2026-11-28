@@ -161,7 +161,21 @@ class GeminiTTS(BaseTool):
 
             # Hold the client: a temporary one can be garbage-collected (closing
             # its HTTP session) before interactions.create sends the request.
-            client = get_genai_client()
+            #
+            # Interactions must be pinned to v1beta on the API-key backend: the
+            # SDK default for this surface is v1, and the speech models
+            # (gemini-*-tts) are only published on v1beta. Without this the call
+            # 404s with "Model 'gemini-3.8-flash-tts' not found". v1alpha is
+            # rejected outright ("API version v1alpha is deprecated").
+            # Vertex AI has its own version scheme, so leave that path alone.
+            _vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in (
+                "true",
+                "1",
+            ) or os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
+            _api_key_mode = bool(os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")) and not _vertex
+            client = get_genai_client(
+                http_options={"api_version": "v1beta"} if _api_key_mode else None
+            )
             result = client.interactions.create(**request)
             audio = getattr(result, "output_audio", None)
             if not audio or not getattr(audio, "data", None):
