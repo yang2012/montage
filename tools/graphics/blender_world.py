@@ -24,8 +24,10 @@ from tools.base_tool import (
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_PORTABLE_BLENDER = (
-    _REPO_ROOT / ".runtime" / "blender" / "blender-4.5.10-windows-x64" / "blender.exe"
+_PORTABLE_BLENDER_CANDIDATES = (
+    _REPO_ROOT / ".runtime" / "blender" / "Blender.app" / "Contents" / "MacOS" / "Blender",
+    _REPO_ROOT / ".runtime" / "blender" / "blender-4.5.10-windows-x64" / "blender.exe",
+    Path("/Applications/Blender.app/Contents/MacOS/Blender"),
 )
 _RUNTIME_SCRIPT = Path(__file__).resolve().parent / "templates" / "blender-world-runtime.py"
 
@@ -34,8 +36,9 @@ def find_blender() -> Path | None:
     configured = os.environ.get("BLENDER_PATH")
     if configured and Path(configured).is_file():
         return Path(configured).resolve()
-    if _PORTABLE_BLENDER.is_file():
-        return _PORTABLE_BLENDER.resolve()
+    for candidate in _PORTABLE_BLENDER_CANDIDATES:
+        if candidate.is_file():
+            return candidate.resolve()
     discovered = shutil.which("blender")
     return Path(discovered).resolve() if discovered else None
 

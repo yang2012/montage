@@ -27,6 +27,7 @@ from tools._comfyui.h3_prompt_lint import (
     VALID_H3_FRAMES,
     check_h3_reference_labels,
     h3_frame_tier,
+    inject_h3_prompt_enhancements,
     lint_h3_prompt_cjk,
     snap_duration_to_h3_frames,
 )
@@ -57,6 +58,7 @@ _WORKFLOW_MAP = {
     "sol-attn-portrait-124": _WORKFLOWS / "minimax-h3-sol-attn-portrait-124.json",
     "multi-ref-turbo": _WORKFLOWS / "minimax-h3-multi-ref-turbo.json",
     "omniref-vsa-124": _WORKFLOWS / "minimax-h3-omniref-vsa-124.json",
+    "i2va-firstframe": _WORKFLOWS / "minimax-h3-i2va-firstframe.json",
 }
 _STACK_KEY = "minimax-h3-ref2va-local"
 _OMNIREF_STACK_KEY = "minimax-h3-omniref-local"
@@ -186,6 +188,16 @@ class MinimaxH3LocalVideo(BaseTool):
             "mode": "local_gpu",
             "model_stack": _OMNIREF_STACK_KEY,
         },
+        "i2va-firstframe": {
+            "tool": "minimax_h3_local_video",
+            "workflow": _WORKFLOW_MAP["i2va-firstframe"].name,
+            "geometry": "1024x576 | 576x1024",
+            "frames": "22..362 (step 17)",
+            "fps": FPS,
+            "native_audio": True,
+            "mode": "local_gpu",
+            "model_stack": _STACK_KEY,
+        },
     }
 
     input_schema = {
@@ -207,13 +219,46 @@ class MinimaxH3LocalVideo(BaseTool):
                     "sol-attn-portrait-124",
                     "multi-ref-turbo",
                     "omniref-vsa-124",
+                    "i2va-firstframe",
                 ],
                 "default": "auto",
                 "description": (
-                    "Execution recipe. 'auto' picks Sol-Attn for 9:16 124f single-ref, "
-                    "OmniRef-VSA when visible_actors>=2 at 16:9 124f, ref2va-209 for "
-                    "default 16:9 209f single-ref, and multi-ref-turbo otherwise."
+                    "Execution recipe. Use 'i2va-firstframe' (or lock_framing=True / last_frame_path) "
+                    "when exact close-up/keyframe framing must be pinned rather than soft Ref2VA appearance."
                 ),
+            },
+            "lock_framing": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Hard-pin framing across the full shot by wiring reference_image_path to BOTH "
+                    "first_frame and last_frame on MiniMaxH3ImageToVideo (validated W1.2 arm B4)."
+                ),
+            },
+            "last_frame_path": {
+                "type": "string",
+                "description": (
+                    "Optional same-scene endpoint frame for controlled push-in/pull-out on i2va-firstframe "
+                    "(W1.2 arm C3). Do NOT pass an unrelated composition (causes clothing morph)."
+                ),
+            },
+            "spatial_layout": {
+                "type": "string",
+                "description": (
+                    "Optional scene-level spatial map (landmarks, screen-left/right, camera side, 180-deg axis) "
+                    "injected before Camera: in detailed_description."
+                ),
+            },
+            "actor_count_lock": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9,
+                "description": "Optional visible character count lock ('EXACT N CHARACTERS — NO DUPLICATES.').",
+            },
+            "location_picture_indices": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1, "maximum": 9},
+                "description": "1-based <Picture K> indices that represent location plates (adds anti-framing/grade bleed guard).",
             },
             "operation": {
                 "type": "string",
@@ -531,7 +576,9 @@ class MinimaxH3LocalVideo(BaseTool):
                 )
             length = int(snapped["recommended_frames"])
         else:
-            if recipe_req in {"sol-attn-portrait-124", "omniref-vsa-124"}:
+            if recipe_req in {"sol-attn-portrait-124", "omniref-vsa-124", "i2va-firstframe"}:
+                length = 124
+            elif bool(inputs.get("lock_framing")) or bool(inputs.get("last_frame_path")):
                 length = 124
             elif recipe_req == "ref2va-209":
                 length = 209
@@ -568,6 +615,15 @@ class MinimaxH3LocalVideo(BaseTool):
                     f"recipe 'omniref-vsa-124' requires 1024x576, 124 frames, 1 image, 0 videos; "
                     f"got {w}x{h}, {length} frames, {num_images} image(s), {num_videos} video(s).",
                 )
+        elif recipe_req == "i2va-firstframe":
+            if num_images > 1 or num_videos > 0:
+                return (
+                    0,
+                    0,
+                    0,
+                    f"recipe 'i2va-firstframe' conditions on 1 first_frame image (plus optional last_frame_path) "
+                    f"and 0 motion videos; got {num_images} image(s), {num_videos} video(s).",
+                )
 
         return w, h, length, None
 
@@ -580,9 +636,14 @@ class MinimaxH3LocalVideo(BaseTool):
         num_images: int,
         num_videos: int,
         visible_actors: int,
+        *,
+        lock_framing: bool = False,
+        has_last_frame: bool = False,
     ) -> str:
         if recipe_req != "auto":
             return recipe_req
+        if lock_framing or has_last_frame:
+            return "i2va-firstframe"
         if num_images == 1 and num_videos == 0:
             if (width, height) == GEOMETRIES["9:16"] and length == 124:
                 _, missing_sparse = self._client.check_nodes(("BlockSparseAttention",))
@@ -665,16 +726,39 @@ class MinimaxH3LocalVideo(BaseTool):
             ref_image_paths = [Path(p) for p in image_refs]
             ref_video_paths = [Path(v) for v in video_refs]
 
+        lock_framing = bool(inputs.get("lock_framing", False))
+        last_frame_raw = str(inputs.get("last_frame_path") or "").strip()
+        if lock_framing and last_frame_raw:
+            return ToolResult(
+                success=False,
+                error="Specify either lock_framing=True (same first/last frame) or last_frame_path, not both.",
+            )
+        last_frame_file: Path | None = None
+        if last_frame_raw and not resume_id:
+            last_frame_file = Path(last_frame_raw)
+            if not last_frame_file.is_file():
+                return ToolResult(
+                    success=False, error=f"last_frame_path not found: {last_frame_file}"
+                )
+
         final_prompt = prompt
+        if final_prompt:
+            final_prompt = inject_h3_prompt_enhancements(
+                final_prompt,
+                actor_count=inputs.get("actor_count_lock"),
+                spatial_layout=inputs.get("spatial_layout"),
+                location_picture_indices=inputs.get("location_picture_indices"),
+            )
         augmented = False
+        total_bound_images = len(ref_image_paths) + (1 if last_frame_file is not None else 0)
         if final_prompt and ref_image_paths:
             if inputs.get("ensure_picture_token", True) and "<Picture" not in final_prompt:
-                pic_tags = " ".join(f"<Picture {i + 1}>" for i in range(len(ref_image_paths)))
+                pic_tags = " ".join(f"<Picture {i + 1}>" for i in range(total_bound_images))
                 final_prompt = f"{pic_tags} {final_prompt}"
                 augmented = True
             label_check = check_h3_reference_labels(
                 final_prompt,
-                num_images=len(ref_image_paths),
+                num_images=total_bound_images,
                 num_videos=len(ref_video_paths),
             )
             if not label_check["valid"]:
@@ -707,14 +791,40 @@ class MinimaxH3LocalVideo(BaseTool):
             len(ref_image_paths),
             len(ref_video_paths),
             int(inputs.get("visible_actors") or 0),
+            lock_framing=lock_framing,
+            has_last_frame=bool(last_frame_raw),
         )
+        if selected_recipe == "i2va-firstframe" and (len(ref_image_paths) > 1 or ref_video_paths):
+            return ToolResult(
+                success=False,
+                error=(
+                    "i2va-firstframe (lock_framing / last_frame_path) accepts exactly 1 first_frame image "
+                    "and 0 motion reference videos."
+                ),
+            )
+        if selected_recipe == "i2va-firstframe" and "not a hard first frame" in final_prompt.lower():
+            label_check.setdefault("warnings", []).append(
+                "Prompt contains 'not a hard first frame' while running i2va-firstframe; "
+                "rewrite <Picture 1> as 'is the first frame at 0.00 seconds' for consistent conditioning."
+            )
+        if last_frame_raw:
+            label_check.setdefault("warnings", []).append(
+                "last_frame_path supplied (FL2VA): ensure first_frame and last_frame are same-scene endpoints "
+                "(unrelated compositions cause mid-clip clothing/appearance morphing)."
+            )
         active_stack_key = (
             _OMNIREF_STACK_KEY if selected_recipe == "omniref-vsa-124" else _STACK_KEY
         )
         required_models = (
             _REQUIRED_MODELS_OMNIREF if active_stack_key == _OMNIREF_STACK_KEY else _REQUIRED_MODELS
         )
-        required_nodes = list(_REQUIRED_NODES_BASE)
+        if selected_recipe == "i2va-firstframe":
+            required_nodes = [
+                "MiniMaxH3ImageToVideo" if n == "MiniMaxH3ReferenceToVideo" else n
+                for n in _REQUIRED_NODES_BASE
+            ]
+        else:
+            required_nodes = list(_REQUIRED_NODES_BASE)
         if selected_recipe in {"sol-attn-portrait-124", "omniref-vsa-124"}:
             required_nodes.append("BlockSparseAttention")
         if ref_video_paths:
@@ -771,6 +881,46 @@ class MinimaxH3LocalVideo(BaseTool):
         try:
             if resume_id:
                 workflow = template
+            elif selected_recipe == "i2va-firstframe":
+                node_prompt = self._find_node_by_class(template, _NODE_PROMPT, "MiniMaxH3ImageToVideo")
+                node_seed = self._find_node_by_class(template, _NODE_SEED, "RandomNoise")
+                if not node_prompt or not node_seed:
+                    return ToolResult(
+                        success=False,
+                        error=(
+                            f"workflow {workflow_file.name} must expose MiniMaxH3ImageToVideo "
+                            "and RandomNoise nodes."
+                        ),
+                    )
+                workflow = ComfyUIClient.patch_workflow(
+                    template,
+                    {
+                        node_prompt: {
+                            "prompt": final_prompt,
+                            "width": width,
+                            "height": height,
+                            "length": length,
+                        },
+                        node_seed: {"noise_seed": seed},
+                    },
+                )
+                first_img = ref_image_paths[0]
+                up_first = self._client.upload_image(first_img, f"om_h3i2v_first_{first_img.name}")
+                workflow["r2_keyframe"] = {"class_type": "LoadImage", "inputs": {"image": up_first}}
+                cond_inputs = workflow[node_prompt]["inputs"]
+                cond_inputs["first_frame"] = ["r2_keyframe", 0]
+                cond_inputs.pop("last_frame", None)
+                if lock_framing:
+                    cond_inputs["last_frame"] = ["r2_keyframe", 0]
+                elif last_frame_file is not None:
+                    up_last = self._client.upload_image(
+                        last_frame_file, f"om_h3i2v_last_{last_frame_file.name}"
+                    )
+                    workflow["r2_last_keyframe"] = {
+                        "class_type": "LoadImage",
+                        "inputs": {"image": up_last},
+                    }
+                    cond_inputs["last_frame"] = ["r2_last_keyframe", 0]
             else:
                 node_prompt = self._find_node_by_class(template, _NODE_PROMPT, "MiniMaxH3ReferenceToVideo")
                 node_seed = self._find_node_by_class(template, _NODE_SEED, "RandomNoise")

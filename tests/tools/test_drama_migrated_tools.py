@@ -373,3 +373,135 @@ def test_spark_funasr_align_and_short_drama_pipeline(tmp_path, monkeypatch):
     repo_root = Path(__file__).resolve().parents[2]
     for skill_rel in manifest["required_skills"]:
         assert (repo_root / "skills" / f"{skill_rel}.md").is_file(), f"Missing skill {skill_rel}"
+
+
+def test_yue2_abc_compile_and_mocked_spark_music(tmp_path, monkeypatch):
+    from tools.audio.yue2_local_music import YuE2LocalMusic
+
+    music = YuE2LocalMusic()
+    abc_file = tmp_path / "theme.abc"
+    comp = music.execute({
+        "operation": "compile_score",
+        "score_events": {
+            "bpm": 76,
+            "key": "Dm",
+            "bars": [
+                {"meter": "4/4", "key": "Dm", "section": "intro"},
+                {"meter": "4/4", "key": "Dm", "section": "intro"},
+            ],
+            "notes": [
+                [0, 2, 62],
+                [2, 2, 65],
+                [4, 4, 69],
+            ],
+            "chords": [
+                [0, "Dm"],
+                [4, "Am"],
+            ],
+        },
+        "output_path": str(abc_file),
+    })
+    assert comp.success is True, comp.error
+    assert abc_file.is_file()
+    assert "Q:1/4=76" in comp.data["music_score"]
+    assert comp.data["score_check"]["event_roundtrip"] is True
+
+    # Mocked Spark YuE2 generation
+    monkeypatch.setattr(
+        "tools.audio.yue2_local_music.ssh_run",
+        lambda *a, **k: subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr("tools.audio.yue2_local_music.scp_to_spark", lambda *a, **k: None)
+
+    def fake_yue_scp_from(remote_path, local_path, **kw):
+        if str(remote_path).endswith("candidate.wav"):
+            tone = (np.sin(np.linspace(0, 40, 48000)) * 6000).astype(np.int16)
+            with wave.open(str(local_path), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(48000)
+                wf.writeframes(np.column_stack([tone, tone]).tobytes())
+        else:
+            Path(local_path).write_text(
+                json.dumps(
+                    {
+                        "abc": comp.data["music_score"],
+                        "cot": "full",
+                        "duration_seconds": 1.0,
+                        "sample_rate": 48000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr("tools.audio.yue2_local_music.scp_from_spark", fake_yue_scp_from)
+    out_bgm = tmp_path / "bgm.wav"
+    gen = music.execute({
+        "operation": "generate",
+        "prompt": "dark suspense strings and low pulse",
+        "music_score": comp.data["music_score"],
+        "bpm": 76,
+        "seed": 2026,
+        "output_path": str(out_bgm),
+    })
+    assert gen.success is True, gen.error
+    assert out_bgm.is_file()
+    assert "CC-BY-NC-4.0" in gen.data["license"]
+
+
+def test_local_sfx_and_pose_reference_catalogs(tmp_path):
+    from tools.audio.local_sfx_library import LocalSFXLibrary
+    from tools.graphics.blender_world import find_blender
+    from tools.graphics.pose_reference_catalog import PoseReferenceCatalog
+
+    repo_root = Path(__file__).resolve().parents[2]
+    sfx_tool = LocalSFXLibrary()
+    if (repo_root / ".local" / "sfx-library" / "catalog.json").is_file():
+        assert sfx_tool.get_status() == ToolStatus.AVAILABLE
+        srch = sfx_tool.execute({"operation": "search", "category": "impact", "limit": 3})
+        assert srch.success is True, srch.error
+        assert srch.data["returned"] >= 1
+        first_sfx = srch.data["items"][0]
+        assert first_sfx["exists"] is True
+        assert "/drama/" not in first_sfx["file_path"]
+
+        clip = _make_test_clip(tmp_path / "base.mp4", duration_sec=1.5)
+        mixed_mp4 = tmp_path / "mixed_sfx.mp4"
+        mix_res = sfx_tool.execute({
+            "operation": "cue_mix",
+            "video_path": str(clip),
+            "cues": [{"id": first_sfx["id"], "start": 0.2, "gain_db": -8.0, "fade_out": 0.1}],
+            "output_path": str(mixed_mp4),
+        })
+        assert mix_res.success is True, mix_res.error
+        assert mixed_mp4.is_file()
+        assert Path(mix_res.data["attributions_path"]).is_file()
+
+    ref_tool = PoseReferenceCatalog()
+    if (repo_root / ".local" / "reference-library" / "catalog.json").is_file():
+        assert ref_tool.get_status() == ToolStatus.AVAILABLE
+        trio = ref_tool.execute({
+            "operation": "bundle_trio",
+            "series": "upper",
+            "view": "front",
+            "category": "autumn",
+        })
+        assert trio.success is True, trio.error
+        assert len(trio.data["image_paths"]) == 3
+        for p in trio.data["image_paths"]:
+            assert Path(p).is_file()
+            assert "/drama/" not in p
+
+        voices = ref_tool.execute({"operation": "list_voices"})
+        assert voices.success is True
+        assert voices.data["count"] >= 1
+        assert all(v["exists"] and "/drama/" not in v["wav_path"] for v in voices.data["voices"])
+
+        assets_3d = ref_tool.execute({"operation": "list_3d_assets"})
+        assert assets_3d.success is True
+        assert assets_3d.data["count"] >= 1
+
+    if (repo_root / ".runtime" / "blender" / "Blender.app").is_dir():
+        bl = find_blender()
+        assert bl is not None and bl.is_file()
+        assert "/drama/" not in str(bl)

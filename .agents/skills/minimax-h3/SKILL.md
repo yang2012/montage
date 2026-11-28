@@ -46,10 +46,19 @@ minimax_h3_local_image.execute({
 
 | Recipe (`recipe`) | Geometry | Frames @ 24fps | Conditioning | When `recipe="auto"` selects it |
 |---|---|---|---|---|
-| `ref2va-209` | `1024x576` (`16:9`) | `209` (`8.708s`) | 1 image (`<Picture 1>`) | Default single-ref landscape shot with no custom frame length |
-| `sol-attn-portrait-124` | `576x1024` (`9:16`) | `124` (`5.167s`) | 1 image (`<Picture 1>`) | Single-ref `9:16` portrait shot at 124 frames (`BlockSparseAttention(selection="sol-attn")`, ~1.7x faster) |
-| `omniref-vsa-124` | `1024x576` (`16:9`) | `124` (`5.167s`) | 1–9 images + 0–3 videos | Multi-actor (`visible_actors >= 2`) 16:9 124f shot when FastH3 OmniRef 8-step INT8 + VSA is installed |
+| `ref2va-209` | `1024x576` (`16:9`) | `209` (`8.708s`) | 1 soft image (`<Picture 1>`) | Default single-ref landscape shot with no custom frame length |
+| `sol-attn-portrait-124` | `576x1024` (`9:16`) | `124` (`5.167s`) | 1 soft image (`<Picture 1>`) | Single-ref `9:16` portrait shot at 124 frames (`BlockSparseAttention(selection="sol-attn")`, ~1.7x faster) |
+| `omniref-vsa-124` | `1024x576` (`16:9`) | `124` (`5.167s`) | 1 composite image (`visible_actors >= 2`) | Multi-actor (`visible_actors >= 2`) 16:9 124f shot when FastH3 OmniRef 8-step INT8 + VSA is installed |
 | `multi-ref-turbo` | `1024x576` or `576x1024` | `22..362` (`5 + 17k`) | 1–9 images (`<Picture 1..9>`) + 0–3 motion videos (`<Video 1..3>`) | Multi-image/video refs or any non-209/non-124 grid duration |
+| `i2va-firstframe` | `1024x576` or `576x1024` | `22..362` (`5 + 17k`) | 1 hard `first_frame` + optional `lock_framing` / `last_frame_path` | Auto-selected when `lock_framing=True` or `last_frame_path` is supplied; pins exact close-up framing |
+
+### When to Choose `i2va-firstframe` vs `ref2va` (Empirically Verified W1.2 Rules)
+
+- `Ref2VA` treats `<Picture 1>` as a **soft appearance reference**, so close-up keyframes often drift back into wide shots (`person height ratio ~0.256`).
+- `i2va-firstframe` (`MiniMaxH3ImageToVideo.first_frame`) reproduces the opening frame nearly pixel-for-pixel (MAE `~3.0`) and boosts close-up subject framing by `+52%`:
+  - **Static / locked close-up (`lock_framing: True`)**: Wires the designed keyframe to **both `first_frame` and `last_frame`** (`FL2VA`), preventing tail framing drift (frame-123 MAE stays `~4.8` vs `~40` without `last_frame`).
+  - **Controlled push-in / pull-out**: Either pass `first_frame` alone (`lock_framing: False`) with slow push-in/pull-out camera wording, or pass a **same-scene crop** via `last_frame_path`. **Never** pass two unrelated compositions as `first_frame` and `last_frame` — H3 morphs wardrobe/identity mid-shot instead of moving the camera.
+  - In `i2va-firstframe` prompts, state `<Picture 1> is the first frame at 0.00 seconds` (never write `"not a hard first frame"`).
 
 ```python
 minimax_h3_local_video.execute({
@@ -95,6 +104,18 @@ Local open-weight H3 runs **without** MiniMax's cloud prompt rewriter, so Qwen3-
 
 - Write all structural sections (`subject_definitions` through `non_diegetic_music`) in **English**. Unwrapped Chinese prose in structural sections degrades Qwen3-VL motion/retention adherence and triggers CJK lint warnings from `minimax_h3_local_video`.
 - Place spoken Mandarin dialogue **strictly inside `<d>[Chinese] 台词内容</d>`** tags. Note: H3 native `<d>` lip-sync locks facial performance timing, **not** cloned voice identity — replace or layer character-locked speech in post with `voxcpm2_local_tts` when exact recurring voice timbre is required.
+
+### High-ROI Optional Prompt Locks & Verified Anti-Patterns
+
+`minimax_h3_local_video` supports three opt-in structural locks validated by gap audits:
+- **`spatial_layout`**: Scene-level geography string (landmarks, screen-left/right, camera side, 180° axis — no character actions) injected verbatim before `Camera:` across all shots in the same scene.
+- **`actor_count_lock`**: Injects `EXACT N CHARACTERS — NO DUPLICATES.` into `summary:` to suppress phantom background extras.
+- **`location_picture_indices`**: Marks 1-based `<Picture K>` slots that are environment/location plates, adding `do not inherit its framing, camera angle, or color grade`.
+- **Silent listener rule**: When multiple actors are visible and only one speaks, state positively that non-speaking actors keep resting closed/still lips (`Visible listeners keep lips closed at rest; do not mouth off-screen or other speakers' lines`).
+- **Falsified anti-patterns (do NOT use)**:
+  - Decapitated 3-view character sheets showed zero consistency gain across 14 A/B pairs.
+  - Realism skin LoRAs degraded H3 output compared to `LoRA 0` control.
+  - Automated vision-LLM frame scoring had `0/3` defect recall with high hallucination; use deterministic `media_diagnose` for signal screening plus human full-clip review.
 
 ---
 

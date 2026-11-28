@@ -166,3 +166,61 @@ def lint_h3_prompt_cjk(prompt: str) -> dict[str, Any]:
         "snippets": snippets,
         "clean": len(hits) == 0,
     }
+
+
+def inject_h3_prompt_enhancements(
+    prompt: str,
+    *,
+    actor_count: int | None = None,
+    spatial_layout: str | None = None,
+    location_picture_indices: list[int] | None = None,
+) -> str:
+    """Inject opt-in Hell Grind high-ROI prompt clauses without mutating omitted fields.
+
+    1. ``actor_count``: Inserts ``EXACT N CHARACTERS — NO DUPLICATES.`` into ``summary:``.
+    2. ``spatial_layout``: Inserts scene-level spatial map before ``Camera:`` in
+       ``detailed_description:`` (or appends to ``detailed_description:``).
+    3. ``location_picture_indices``: Appends ``do not inherit its framing, camera angle,
+       or color grade`` guard for environment/location reference slots.
+    """
+    out = prompt
+    if actor_count is not None and int(actor_count) > 0:
+        header = f"EXACT {int(actor_count)} CHARACTERS — NO DUPLICATES."
+        if header not in out:
+            if "summary:\n" in out:
+                out = out.replace("summary:\n", f"summary:\n{header} ", 1)
+            else:
+                out = f"{header}\n{out}"
+
+    if spatial_layout and spatial_layout.strip():
+        clean_layout = " ".join(spatial_layout.strip().split())
+        clause = f"Spatial layout: {clean_layout}"
+        if clause not in out:
+            if "Camera:" in out:
+                out = out.replace("Camera:", f"{clause}\nCamera:", 1)
+            elif "detailed_description:\n" in out:
+                out = out.replace(
+                    "detailed_description:\n",
+                    f"detailed_description:\n{clause}\n",
+                    1,
+                )
+            else:
+                out = f"{out}\n{clause}"
+
+    if location_picture_indices:
+        guards = [
+            f"<Picture {int(idx)}> (location/environment reference): do not inherit its framing, camera angle, or color grade."
+            for idx in sorted({int(x) for x in location_picture_indices if int(x) >= 1})
+        ]
+        if guards:
+            block = "\n".join(guards)
+            if "retention_analysis:\n" in out:
+                out = out.replace(
+                    "retention_analysis:\n",
+                    f"retention_analysis:\n{block}\n",
+                    1,
+                )
+            else:
+                out = f"{out}\n{block}"
+
+    return out

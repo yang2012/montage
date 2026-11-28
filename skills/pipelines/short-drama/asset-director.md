@@ -6,17 +6,29 @@ You execute visual and audio generation for `scene_plan` and produce a verified 
 
 ## Generation Order & Rules
 
-### 1. Character Anchors & Multi-Ref Keyframes (`minimax_h3_local_image` / `image_selector`)
-1. Generate de-contextualized character anchors and clean location plates first (`t2i`).
-2. Compose shot-specific opening keyframes with 1–16 references (`image_paths`), binding `<Picture 1>` to the character anchor and `<Picture 2>` to the location plate (or prior shot's extracted last frame from `shot_continuity` `operation="extract_last_frame"`).
+### 1. Character Anchors, Pose/Costume/Face Trio Plates & Multi-Ref Keyframes
+1. Query `pose_reference_catalog` (`operation="bundle_trio"` or `operation="search"`) when you need exact camera-angle pose plates (`front`/`side`/`diag`/`high`/`low`), seasonal wardrobe plates, or face plates (`<Picture 1>` pose + `<Picture 2>` costume + `<Picture 3>` face — strictly for local conditioning, never ship raw plates).
+2. Compose shot-specific opening keyframes with `minimax_h3_local_image` (`image_paths`), binding character anchors and clean location plates.
+
+```python
+pose_reference_catalog.execute({
+    "operation": "bundle_trio",
+    "series": "upper",
+    "view": "diag",
+    "category": "autumn",
+})
+```
 
 ### 2. H3 Video Shots (`minimax_h3_local_video` / `video_selector`)
 - Write every prompt in the **6-section English Ref2VA structure** (`subject_definitions` -> `summary` -> `retention_analysis` R1–R5 -> `detailed_description` -> `overall_soundscape` -> `non_diegetic_music`).
+- **Close-up framing lock**: When a shot requires exact close-up/medium-close framing that `Ref2VA` might drift out of, use `recipe: "i2va-firstframe"` with `lock_framing: True` (wires the designed keyframe to both `first_frame` and `last_frame`), or pass a same-scene crop to `last_frame_path` for controlled push-in/pull-out.
+- Pass `spatial_layout` (scene geography), `actor_count_lock`, and `location_picture_indices` to prevent axis flips, extra characters, and location-plate framing bleed.
 - Keep all structural prose in **English**; wrap Mandarin lip-sync lines strictly in `<d>[Chinese] ...</d>`.
 - On 209-frame shots where external dialogue or score covers the second half, pass `mute_209_tail: True`.
 
-### 3. Character Dialogue & Timestamp Alignment (`voxcpm2_local_tts` + `spark_funasr_align`)
-- Synthesize recurring character lines with `voxcpm2_local_tts` using each character's approved reference WAV (`trim_reference_to_7s: True`, Chinese-only `style_prefix`, `reference_speed_atempo` for tight shot windows).
+### 3. Character Dialogue, Local YuE2 Score & Timestamp Alignment
+- Discover migrated character voice references via `pose_reference_catalog.execute({"operation": "list_voices"})`, then synthesize recurring character lines with `voxcpm2_local_tts` (`trim_reference_to_7s: True`, Chinese-only `style_prefix`, `reference_speed_atempo` for tight shot windows).
+- For bespoke instrumental score on DGX Spark, compile beat-domain notes/chords or generate 48 kHz BGM with `yue2_local_music` (`operation="compile_score"` / `"generate"`), and search 2,605 offline CC0/Mixkit Foley & ambience WAVs via `local_sfx_library` (`operation="search"`).
 - Run `spark_funasr_align` (`operation="align"`) with the exact spoken `transcript` to produce frame-accurate `.srt` and word timestamps (falling back to `transcriber` / `subtitle_gen` when Spark SSH is offline).
 
 ```python

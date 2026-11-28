@@ -157,6 +157,7 @@ EXPECTED_WORKFLOWS = [
     "minimax-h3-sol-attn-portrait-124.json",
     "minimax-h3-multi-ref-turbo.json",
     "minimax-h3-omniref-vsa-124.json",
+    "minimax-h3-i2va-firstframe.json",
     "seedvr2-3b-int8-refinement.json",
 ]
 
@@ -1948,6 +1949,37 @@ class TestMinimaxH3LocalTools:
         wf_multi = captured[-1][1]
         assert wf_multi["r2_8"]["inputs"]["length"] == 56
         assert wf_multi["r2_8"]["inputs"]["ref_videos.ref_video_0"] == ["h3_ref_video_0_components", 0]
+
+        # 4) Close-up framing lock (lock_framing=True) -> auto routes to i2va-firstframe with first+last frame
+        monkeypatch.setattr(
+            "tools.video.minimax_h3_local_video.probe_output",
+            lambda p: {"video_width": 576, "video_height": 1024, "duration_seconds": 5.167},
+        )
+        r_i2va = tool.execute({
+            "prompt": (
+                "subject_definitions:\n<Picture 1> is the first frame at 0.00 seconds.\n"
+                "summary:\nLocked close-up.\n"
+                "retention_analysis:\n<Picture 1>: fully_preserved.\n"
+                "detailed_description:\nCamera: Locked tripod.\n"
+                "overall_soundscape:\nQuiet room tone, no speech.\n"
+                "non_diegetic_music:\nnone"
+            ),
+            "reference_image_path": str(ref1),
+            "aspect_ratio": "9:16",
+            "lock_framing": True,
+            "actor_count_lock": 1,
+            "spatial_layout": "Desk screen-left, rainy window screen-right, 180-deg axis along wall.",
+            "output_path": str(tmp_path / "i2va_locked.mp4"),
+            "seed": 14,
+        })
+        assert r_i2va.success is True, r_i2va.error
+        assert r_i2va.data["recipe"] == "i2va-firstframe"
+        wf_i2va = captured[-1][1]
+        assert wf_i2va["r2_8"]["class_type"] == "MiniMaxH3ImageToVideo"
+        assert wf_i2va["r2_8"]["inputs"]["first_frame"] == ["r2_keyframe", 0]
+        assert wf_i2va["r2_8"]["inputs"]["last_frame"] == ["r2_keyframe", 0]
+        assert "EXACT 1 CHARACTERS — NO DUPLICATES." in wf_i2va["r2_8"]["inputs"]["prompt"]
+        assert "Spatial layout: Desk screen-left" in wf_i2va["r2_8"]["inputs"]["prompt"]
 
     def test_supervisor_ensure_running_and_seedvr2_upscale(self, tmp_path, monkeypatch):
         from tools._comfyui.client import ComfyUIClient

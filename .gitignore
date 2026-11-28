@@ -102,6 +102,10 @@ venv/
 # used by blender_world). These are checksum-verified but never committed.
 .runtime/
 
+# Migrated local media & reference libraries (SFX WAVs, PoseAtlas reference plates,
+# approved character voice WAVs, PolyHaven 3D assets, Spark maintenance scripts)
+.local/
+
 # Local Wan / diffusers GPU environment
 .venv-wan/
 

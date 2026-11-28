@@ -130,9 +130,11 @@ stages:
       - scene_plan
     optional_tools:
       - shot_continuity
+      - pose_reference_catalog
       - frame_sampler
     tools_available:
       - shot_continuity
+      - pose_reference_catalog
       - frame_sampler
     checkpoint_required: true
     human_approval_default: true
@@ -160,10 +162,14 @@ stages:
       - tts_selector
       - minimax_h3_local_image
       - minimax_h3_local_video
+      - pose_reference_catalog
       - voxcpm2_local_tts
+      - yue2_local_music
+      - local_sfx_library
       - spark_funasr_align
       - media_diagnose
       - shot_continuity
+      - blender_world
       - subtitle_gen
       - pixabay_music
       - freesound_music
@@ -174,10 +180,14 @@ stages:
       - tts_selector
       - minimax_h3_local_image
       - minimax_h3_local_video
+      - pose_reference_catalog
       - voxcpm2_local_tts
+      - yue2_local_music
+      - local_sfx_library
       - spark_funasr_align
       - media_diagnose
       - shot_continuity
+      - blender_world
       - subtitle_gen
       - pixabay_music
       - freesound_music
@@ -233,6 +243,7 @@ stages:
       - audio_mixer
     optional_tools:
       - h3_scene_stitch
+      - local_sfx_library
       - seedvr2_local_upscale
       - hyperframes_compose
       - video_stitch
@@ -244,6 +255,7 @@ stages:
       - video_compose
       - hyperframes_compose
       - h3_scene_stitch
+      - local_sfx_library
       - seedvr2_local_upscale
       - audio_mixer
       - video_stitch
