@@ -493,6 +493,11 @@ class VideoSelector(BaseTool):
             "ltx2-local": "ltx",
             "cogvideo-5b": "cogvideo",
             "cogvideo-2b": "cogvideo",
+            # Local MiniMax H3 open weights (ComfyUI). Lets a workspace pin
+            # VIDEO_GEN_LOCAL_MODEL=minimax-h3-local to make the local line the
+            # default instead of relying on every caller passing preferred_tool.
+            "minimax-h3-local": "comfyui",
+            "h3-local": "comfyui",
         }
         if preferred == "auto" and env_hint in env_map:
             preferred = env_map[env_hint]

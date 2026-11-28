@@ -46,6 +46,21 @@ renderer and `render_runtime="ffmpeg"` solely as the image-sequence/audio packag
 
 For hero/reference-driven work, `quality_tier="production"` is mandatory. Install licensed catalogs with `threejs_asset_catalog`, generate unique meshes with Atlas/fal when useful, assemble and render in Blender, and reject the asset gate if dominant primitives, flat untextured ground, low regional object density, or obvious repetition remain. `blockout` exists only for layout/camera approval.
 
+### Local-first generation default
+
+This workspace is configured to generate **images and video on the local MiniMax H3
+line by default** (`VIDEO_GEN_LOCAL_MODEL=minimax-h3-local`,
+`IMAGE_GEN_LOCAL_MODEL=minimax-h3-local` in `.env`). With those set,
+`video_selector` and `image_selector` route `auto` to
+`minimax_h3_local_video` / `minimax_h3_local_image`; you do not need to pass
+`preferred_tool` on every call.
+
+An explicit `preferred_provider` still wins, so a cloud provider remains
+reachable when a brief genuinely needs what the local recipe cannot do —
+different geometry, on-screen text, conversational edit, or a duration other
+than 8.708s. Switching away from the local default is a provider change: say so
+and log it (`category: "provider_selection"`), don't let it happen silently.
+
 ### 1. Prioritize Source Selects
 
 Start with:

@@ -19,6 +19,8 @@ don't define them keep the static behaviour):
 
 from __future__ import annotations
 
+import os
+
 from typing import Any
 
 from tools.base_tool import (
@@ -401,6 +403,16 @@ class ImageSelector(BaseTool):
         if allowed:
             candidates = [tool for tool in candidates if tool.provider in allowed]
         candidates = self._filter_candidates(inputs, candidates)
+
+        # Workspace-level default, mirroring video_selector's VIDEO_GEN_LOCAL_MODEL.
+        # An explicit preferred_provider still wins; this only replaces "auto".
+        env_hint = os.environ.get("IMAGE_GEN_LOCAL_MODEL", "").lower()
+        env_map = {
+            "minimax-h3-local": "comfyui",
+            "h3-local": "comfyui",
+        }
+        if preferred == "auto" and env_hint in env_map:
+            preferred = env_map[env_hint]
 
         rankings = rank_providers(candidates, task_context)
 
