@@ -77,7 +77,11 @@ def test_gemini_omni_is_discovered_as_video_provider():
     assert tool.supports["conversational_editing"] is True
     assert "gemini-omni" in tool.agent_skills
     assert tool.retry_policy.max_retries == 0
-    assert tool.input_schema["properties"]["model"]["enum"] == ["gemini-omni-1.1-flash"]
+    assert tool.input_schema["properties"]["model"]["enum"] == [
+        "gemini-omni-1.2-flash",
+        "gemini-omni-1.1-flash",
+    ]
+    assert tool.input_schema["properties"]["model"]["default"] == "gemini-omni-1.2-flash"
     assert tool.input_schema["properties"]["resolution"]["enum"] == ["720p"]
 
 
@@ -192,7 +196,7 @@ def test_gemini_omni_rejects_deprecated_preview_before_paid_call(monkeypatch, ge
     )
 
     assert not result.success
-    assert "gemini-omni-1.1-flash" in (result.error or "")
+    assert "gemini-omni-1.2-flash" in (result.error or "")
     assert calls["post"] == []
 
 
@@ -225,8 +229,8 @@ def test_gemini_omni_text_to_video_via_uri_delivery(monkeypatch, tmp_path, gemin
     assert result.data["editable"] is True
 
     payload = calls["post"][0]["json"]
-    assert payload["model"] == "gemini-omni-1.1-flash"
-    assert result.data["model"] == "gemini-omni-1.1-flash"
+    assert payload["model"] == "gemini-omni-1.2-flash"
+    assert result.data["model"] == "gemini-omni-1.2-flash"
     assert payload["input"] == "A marble rolling on a track, single continuous shot."
     assert payload["response_format"] == {
         "type": "video",

@@ -42,9 +42,16 @@ from tools.base_tool import (
 
 DEFAULT_WHISPER_PYTHON = "/home/justinyang/ai/venvs/corpus-asr-ct2/bin/python"
 DEFAULT_WHISPER_ROOT = "/home/justinyang/ai/drama-experiments/corpus-asr-20261115"
-DEFAULT_FUNASR_PYTHON = "/home/justinyang/ai/venvs/funasr-cpu/bin/python"
+DEFAULT_FUNASR_PYTHON = "/home/justinyang/ai/venvs/emotion-review/bin/python"
 DEFAULT_FUNASR_MODEL_DIR = (
-    "/home/justinyang/ai/models/funasr/speech_timestamp_prediction-v1-16k-offline"
+    "/home/justinyang/ai/models/subtitle/funasr-tp-v2.0.4"
+)
+DEFAULT_QWEN_SUBTITLE_PYTHON = "/home/justinyang/ai/venvs/qwen-subtitle-0.0.6/bin/python"
+DEFAULT_QWEN_ASR_MODEL_DIR = (
+    "/home/justinyang/ai/models/qwen-subtitle/Qwen3-ASR-1.7B-a04930dbe5419bfee073f7cade734f572689a3a8"
+)
+DEFAULT_QWEN_ALIGNER_MODEL_DIR = (
+    "/home/justinyang/ai/models/qwen-subtitle/Qwen3-ForcedAligner-0.6B-cf1c50164ea3ac48240d12bef5ead74aee0720cc"
 )
 
 _CLAUSE_BREAK_RE = re.compile(r"[。！？!?；;，,\n]+")
@@ -143,8 +150,8 @@ class SparkFunASRAlign(BaseTool):
         "subtitle_alignment",
     ]
     best_for = [
-        "exact character/word forced alignment for known Chinese dialogue via FunASR MonotonicAligner",
-        "offline faster-whisper transcription on DGX Spark without local Mac GPU load",
+        "exact character/word forced alignment for known Chinese dialogue via FunASR MonotonicAligner or Qwen3-ForcedAligner-0.6B",
+        "offline faster-whisper or Qwen3-ASR-1.7B transcription on DGX Spark without local Mac GPU load",
     ]
     fallback = "transcriber"
     fallback_tools = ["transcriber", "dashscope_asr"]
@@ -169,22 +176,35 @@ class SparkFunASRAlign(BaseTool):
                 "type": "string",
                 "enum": ["align", "transcribe"],
                 "default": "align",
-                "description": "'align' performs FunASR MonotonicAligner forced alignment with transcript; 'transcribe' runs Spark faster-whisper.",
+                "description": "'align' performs forced alignment with transcript; 'transcribe' runs offline ASR on Spark.",
+            },
+            "backend": {
+                "type": "string",
+                "enum": ["auto", "funasr", "faster_whisper", "qwen3"],
+                "default": "auto",
+                "description": (
+                    "Spark backend: 'auto' uses FunASR for align and faster-whisper for transcribe; "
+                    "'qwen3' uses Qwen3-ForcedAligner-0.6B (align) or Qwen3-ASR-1.7B + ForcedAligner (transcribe) on Spark GPU."
+                ),
             },
             "transcript": {
                 "type": "string",
                 "description": "Exact spoken text (required when operation='align').",
             },
+            "context": {
+                "type": "string",
+                "description": "Optional domain/proper-noun hint passed to Qwen3-ASR when backend='qwen3' and operation='transcribe'.",
+            },
             "language": {
                 "type": "string",
                 "default": "zh",
-                "description": "ISO language code for faster-whisper transcription (e.g. 'zh', 'en').",
+                "description": "ISO language code or full name for ASR/alignment (e.g. 'zh', 'en', 'Chinese', 'English').",
             },
             "model_size": {
                 "type": "string",
                 "enum": ["tiny", "small"],
                 "default": "small",
-                "description": "Spark faster-whisper local weight size when operation='transcribe'.",
+                "description": "Spark faster-whisper local weight size when operation='transcribe' and backend='faster_whisper'.",
             },
             "output_srt_path": {
                 "type": "string",
@@ -218,6 +238,26 @@ class SparkFunASRAlign(BaseTool):
                 "default": DEFAULT_WHISPER_ROOT,
                 "description": "Remote faster-whisper experiment root containing weights/.",
             },
+            "qwen_python": {
+                "type": "string",
+                "default": DEFAULT_QWEN_SUBTITLE_PYTHON,
+                "description": "Remote qwen-asr Python binary on Spark when backend='qwen3'.",
+            },
+            "qwen_asr_model_dir": {
+                "type": "string",
+                "default": DEFAULT_QWEN_ASR_MODEL_DIR,
+                "description": "Remote Qwen3-ASR-1.7B model directory on Spark.",
+            },
+            "qwen_aligner_model_dir": {
+                "type": "string",
+                "default": DEFAULT_QWEN_ALIGNER_MODEL_DIR,
+                "description": "Remote Qwen3-ForcedAligner-0.6B model directory on Spark.",
+            },
+            "qwen_device": {
+                "type": "string",
+                "default": "cuda:0",
+                "description": "Torch device for Qwen3 backend on Spark ('cuda:0' or 'cpu').",
+            },
         },
     }
 
@@ -248,6 +288,31 @@ class SparkFunASRAlign(BaseTool):
                 return ToolResult(
                     success=False,
                     error=f"Invalid operation {operation!r}; expected 'align' or 'transcribe'.",
+                )
+
+            raw_backend = str(inputs.get("backend") or "auto").strip().lower()
+            if raw_backend not in {"auto", "funasr", "faster_whisper", "qwen3"}:
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"Invalid backend {raw_backend!r}; expected 'auto', "
+                        "'funasr', 'faster_whisper', or 'qwen3'."
+                    ),
+                )
+            if raw_backend == "auto":
+                backend = "funasr" if operation == "align" else "faster_whisper"
+            else:
+                backend = raw_backend
+
+            if operation == "align" and backend == "faster_whisper":
+                return ToolResult(
+                    success=False,
+                    error="backend='faster_whisper' only supports operation='transcribe'; use 'funasr' or 'qwen3' for 'align'.",
+                )
+            if operation == "transcribe" and backend == "funasr":
+                return ToolResult(
+                    success=False,
+                    error="backend='funasr' only supports operation='align'; use 'faster_whisper' or 'qwen3' for 'transcribe'.",
                 )
 
             transcript = str(inputs.get("transcript") or "").strip()
@@ -309,7 +374,64 @@ class SparkFunASRAlign(BaseTool):
                     scp_to_spark(wav_16k, f"{remote_dir}/audio_16k.wav", host=spark_host)
                     worker_local = tmp_root / "worker.py"
 
-                    if operation == "align":
+                    if backend == "qwen3":
+                        worker_local.write_text(_REMOTE_QWEN3_WORKER, encoding="utf-8")
+                        scp_to_spark(
+                            worker_local, f"{remote_dir}/worker.py", host=spark_host
+                        )
+                        qwen_py = str(
+                            inputs.get("qwen_python") or DEFAULT_QWEN_SUBTITLE_PYTHON
+                        )
+                        qwen_asr_dir = str(
+                            inputs.get("qwen_asr_model_dir") or DEFAULT_QWEN_ASR_MODEL_DIR
+                        )
+                        qwen_aligner_dir = str(
+                            inputs.get("qwen_aligner_model_dir")
+                            or DEFAULT_QWEN_ALIGNER_MODEL_DIR
+                        )
+                        qwen_device = str(inputs.get("qwen_device") or "cuda:0")
+                        language = str(inputs.get("language") or "zh")
+                        context_text = str(inputs.get("context") or "")
+                        cmd_parts = [
+                            f"PY={shlex.quote(qwen_py)};",
+                            "if [ ! -x \"$PY\" ]; then",
+                            "  for cand in $HOME/ai/venvs/*/bin/python; do",
+                            "    if \"$cand\" -c 'import qwen_asr' >/dev/null 2>&1; then PY=\"$cand\"; break; fi;",
+                            "  done;",
+                            "fi;",
+                            f"\"$PY\" {shlex.quote(remote_dir + '/worker.py')}",
+                            f"--operation {shlex.quote(operation)}",
+                            f"--audio {shlex.quote(remote_dir + '/audio_16k.wav')}",
+                            f"--asr-model {shlex.quote(qwen_asr_dir)}",
+                            f"--aligner-model {shlex.quote(qwen_aligner_dir)}",
+                            f"--device {shlex.quote(qwen_device)}",
+                            f"--language {shlex.quote(language)}",
+                            f"--output {shlex.quote(remote_dir + '/output.json')}",
+                        ]
+                        if operation == "align":
+                            text_local = tmp_root / "transcript.txt"
+                            text_local.write_text(transcript, encoding="utf-8")
+                            scp_to_spark(
+                                text_local,
+                                f"{remote_dir}/transcript.txt",
+                                host=spark_host,
+                            )
+                            cmd_parts.append(
+                                f"--text {shlex.quote(remote_dir + '/transcript.txt')}"
+                            )
+                        elif context_text:
+                            ctx_local = tmp_root / "context.txt"
+                            ctx_local.write_text(context_text, encoding="utf-8")
+                            scp_to_spark(
+                                ctx_local,
+                                f"{remote_dir}/context.txt",
+                                host=spark_host,
+                            )
+                            cmd_parts.append(
+                                f"--context-file {shlex.quote(remote_dir + '/context.txt')}"
+                            )
+                        remote_cmd = " ".join(cmd_parts)
+                    elif operation == "align":
                         text_local = tmp_root / "transcript.txt"
                         text_local.write_text(transcript, encoding="utf-8")
                         worker_local.write_text(_REMOTE_FUNASR_WORKER, encoding="utf-8")
@@ -383,7 +505,20 @@ class SparkFunASRAlign(BaseTool):
                 words = payload.get("words") or []
                 segments = group_words_into_clauses(transcript, words)
                 final_text = transcript
-                model_used = "FunASR/MonotonicAligner"
+                model_used = (
+                    "Qwen3-ForcedAligner-0.6B"
+                    if backend == "qwen3"
+                    else "FunASR/MonotonicAligner"
+                )
+            elif backend == "qwen3":
+                words = payload.get("words") or []
+                final_text = str(payload.get("text") or "")
+                segments = (
+                    group_words_into_clauses(final_text, words)
+                    if final_text and words
+                    else (payload.get("segments") or [])
+                )
+                model_used = "Qwen3-ASR-1.7B+Qwen3-ForcedAligner-0.6B"
             else:
                 words = payload.get("words") or []
                 segments = payload.get("segments") or []
@@ -403,6 +538,7 @@ class SparkFunASRAlign(BaseTool):
             json_path_str: str | None = None
             result_data: dict[str, Any] = {
                 "operation": operation,
+                "backend": backend,
                 "text": final_text,
                 "segments": segments,
                 "words": words,
@@ -579,6 +715,135 @@ def main() -> None:
             },
             ensure_ascii=False,
         ),
+        encoding="utf-8",
+    )
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_REMOTE_QWEN3_WORKER = """#!/usr/bin/env python3
+import argparse
+import json
+from pathlib import Path
+
+import torch
+from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
+
+_LANG_MAP = {
+    "zh": "Chinese",
+    "zh-cn": "Chinese",
+    "zh-tw": "Chinese",
+    "en": "English",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "fr": "French",
+    "de": "German",
+    "es": "Spanish",
+    "ru": "Russian",
+    "ar": "Arabic",
+    "pt": "Portuguese",
+    "it": "Italian",
+}
+
+
+def _resolve_lang(raw: str) -> str | None:
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return None
+    return _LANG_MAP.get(cleaned.lower(), cleaned)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--operation", choices=["align", "transcribe"], required=True)
+    parser.add_argument("--audio", type=Path, required=True)
+    parser.add_argument("--asr-model", type=Path, required=True)
+    parser.add_argument("--aligner-model", type=Path, required=True)
+    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--language", type=str, default="zh")
+    parser.add_argument("--text", type=Path)
+    parser.add_argument("--context-file", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+
+    device = args.device
+    dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+    lang = _resolve_lang(args.language)
+    audio_str = str(args.audio.expanduser().resolve())
+
+    if args.operation == "align":
+        transcript = args.text.read_text(encoding="utf-8").strip()
+        aligner = Qwen3ForcedAligner.from_pretrained(
+            str(args.aligner_model.expanduser().resolve()),
+            device_map=device,
+            dtype=dtype,
+            local_files_only=True,
+        )
+        align_kwargs = {"audio": audio_str, "text": transcript}
+        if lang is not None:
+            align_kwargs["language"] = lang
+        aligned = aligner.align(**align_kwargs)[0]
+        words = [
+            {
+                "word": str(item.text),
+                "start": round(float(item.start_time), 3),
+                "end": round(float(item.end_time), 3),
+            }
+            for item in aligned
+        ]
+        args.output.write_text(
+            json.dumps({"text": transcript, "words": words}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return
+
+    context = (
+        args.context_file.read_text(encoding="utf-8").strip()
+        if args.context_file and args.context_file.is_file()
+        else ""
+    )
+    asr = Qwen3ASRModel.from_pretrained(
+        str(args.asr_model.expanduser().resolve()),
+        device_map=device,
+        dtype=dtype,
+        local_files_only=True,
+        max_inference_batch_size=1,
+        max_new_tokens=4096,
+    )
+    asr_kwargs = {"audio": audio_str, "context": context}
+    if lang is not None:
+        asr_kwargs["language"] = lang
+    text = str(asr.transcribe(**asr_kwargs)[0].text).strip()
+    del asr
+    if device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    words = []
+    aligner_dir = args.aligner_model.expanduser().resolve()
+    if text and aligner_dir.is_dir():
+        aligner = Qwen3ForcedAligner.from_pretrained(
+            str(aligner_dir),
+            device_map=device,
+            dtype=dtype,
+            local_files_only=True,
+        )
+        align_kwargs = {"audio": audio_str, "text": text}
+        if lang is not None:
+            align_kwargs["language"] = lang
+        aligned = aligner.align(**align_kwargs)[0]
+        words = [
+            {
+                "word": str(item.text),
+                "start": round(float(item.start_time), 3),
+                "end": round(float(item.end_time), 3),
+            }
+            for item in aligned
+        ]
+
+    args.output.write_text(
+        json.dumps({"text": text, "words": words}, ensure_ascii=False),
         encoding="utf-8",
     )
 

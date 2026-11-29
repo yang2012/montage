@@ -366,6 +366,26 @@ def test_spark_funasr_align_and_short_drama_pipeline(tmp_path, monkeypatch):
     assert a_res.success is True, a_res.error
     assert srt_out.is_file()
     assert len(a_res.data["segments"]) == 2
+    assert a_res.data["backend"] == "funasr"
+
+    # Qwen3-ForcedAligner & Qwen3-ASR backend routing
+    q_res = aligner.execute({
+        "audio_path": str(src_wav),
+        "operation": "align",
+        "backend": "qwen3",
+        "transcript": "先关灯。快走！",
+    })
+    assert q_res.success is True, q_res.error
+    assert q_res.data["backend"] == "qwen3"
+    assert q_res.model == "Qwen3-ForcedAligner-0.6B"
+    assert len(q_res.data["segments"]) == 2
+
+    bad_combo = aligner.execute({
+        "audio_path": str(src_wav),
+        "operation": "transcribe",
+        "backend": "funasr",
+    })
+    assert bad_combo.success is False
 
     # Verify short-drama pipeline loads and all declared skill files exist
     manifest = load_pipeline("short-drama")

@@ -45,8 +45,11 @@ VIDEO_MODELS = [
     "kling-v2-5-turbo",
     "kling-v2-6",
     "kling-v3",
+    "kling-v4",
+    "kling-v4-flash",
     "kling-video-o1",
     "kling-v3-omni",
+    "kling-v4-omni",
 ]
 CLASSIC_VIDEO_MODELS = [
     "kling-v1",
@@ -58,8 +61,10 @@ CLASSIC_VIDEO_MODELS = [
     "kling-v2-5-turbo",
     "kling-v2-6",
     "kling-v3",
+    "kling-v4",
+    "kling-v4-flash",
 ]
-OMNI_VIDEO_MODELS = ["kling-video-o1", "kling-v3-omni"]
+OMNI_VIDEO_MODELS = ["kling-video-o1", "kling-v3-omni", "kling-v4-omni"]
 
 IMAGE_MODELS = [
     "kling-v1",
@@ -81,9 +86,9 @@ IMAGE_GENERATION_MODELS = [
 ]
 OMNI_IMAGE_MODELS = ["kling-image-o1", "kling-v3-omni"]
 
-VIDEO_DURATIONS = [str(value) for value in range(3, 16)]
+VIDEO_DURATIONS = [str(value) for value in range(3, 31)]
 VIDEO_ASPECT_RATIOS = ["16:9", "9:16", "1:1"]
-VIDEO_RESOLUTIONS = ["720p", "1080p"]
+VIDEO_RESOLUTIONS = ["720p", "1080p", "4k"]
 VIDEO_MODES = ["std", "pro", "4k"]
 SOUND_VALUES = ["on", "off"]
 

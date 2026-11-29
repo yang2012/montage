@@ -1,4 +1,9 @@
-"""OpenAI Sora video generation via the OpenAI Video API."""
+"""[DEPRECATED] OpenAI Sora video generation via the OpenAI Video API.
+
+OpenAI retired the Sora app, Sora 2 models, and the OpenAI Videos API in late 2026.
+Retained for legacy contract compatibility only; prefer `gemini_omni_video`,
+`seedance_video`, `kling_official_video`, or `veo_video` for new productions.
+"""
 
 from __future__ import annotations
 
@@ -45,6 +50,8 @@ class SoraVideo(BaseTool):
 
     dependencies = []
     install_instructions = (
+        "[DEPRECATED: OpenAI retired the Sora 2 / Videos API in late 2026. "
+        "Prefer gemini_omni_video, seedance_video, kling_official_video, or veo_video.]\n"
         "Set OPENAI_API_KEY to your OpenAI API key with Sora API access.\n"
         "  pip install 'openai>=2.44.0'"
     )
@@ -64,7 +71,12 @@ class SoraVideo(BaseTool):
         "short cinematic product-ad inserts with native ambience or dialogue",
         "4, 8, or 12 second social-video clips that OpenMontage can stitch and compose",
     ]
-    not_good_for = ["offline generation", "long continuous scenes", "projects without Sora API access"]
+    not_good_for = [
+        "new productions (DEPRECATED: OpenAI retired Sora 2 / Videos API in late 2026)",
+        "offline generation",
+        "long continuous scenes",
+        "projects without Sora API access",
+    ]
     fallback_tools = ["veo_video", "gemini_omni_video", "seedance_video", "kling_video", "minimax_video"]
 
     input_schema = {

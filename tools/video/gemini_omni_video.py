@@ -37,7 +37,8 @@ from tools.base_tool import (
 
 _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
-_DEFAULT_MODEL = "gemini-omni-1.1-flash"
+_DEFAULT_MODEL = "gemini-omni-1.2-flash"
+_ALLOWED_MODELS = ["gemini-omni-1.2-flash", "gemini-omni-1.1-flash"]
 # Billed at 5,792 output tokens per second of 720p video, $17.50/1M tokens
 # (ai.google.dev/gemini-api/docs/pricing) — effectively ~$0.10 per second.
 _OUTPUT_VIDEO_TOKENS_PER_SECOND = 5_792
@@ -90,14 +91,14 @@ class GeminiOmniVideo(BaseTool):
     best_for = [
         "iterative natural-language video editing (edit a clip without regenerating it)",
         "reference-image-driven clips via <FIRST_FRAME>/<IMAGE_REF_N> prompt tags",
-        "fast 3-10s clips with synced audio, rendered text, and timecoded beats from one Google key",
+        "fast 3-15s clips with synced audio, rendered text, and timecoded beats from one Google key",
     ]
     not_good_for = [
-        "clips longer than 10 seconds or above 720p",
+        "clips longer than 15 seconds or above 720p",
         "seed-reproducible output or negative-prompt control",
         "offline generation",
     ]
-    fallback_tools = ["veo_video", "sora_video", "kling_video", "minimax_video"]
+    fallback_tools = ["veo_video", "seedance_video", "kling_video", "minimax_video"]
     # Conversational editing + native audio are unique in the fleet, but this
     # adapter is capped at 720p/10s — below seedance (0.95) and grok/runway (0.9)
     # on raw generation fidelity. Without a quality_score the scorer would only
@@ -124,9 +125,9 @@ class GeminiOmniVideo(BaseTool):
             },
             "model": {
                 "type": "string",
-                "enum": [_DEFAULT_MODEL],
+                "enum": _ALLOWED_MODELS,
                 "default": _DEFAULT_MODEL,
-                "description": "Stable Gemini Omni 1.1 Flash model.",
+                "description": "Stable Gemini Omni Flash model (1.2 Flash default; 1.1 Flash retained for compatibility).",
             },
             "aspect_ratio": {
                 "type": "string",
@@ -477,10 +478,10 @@ class GeminiOmniVideo(BaseTool):
 
         start = time.time()
         model = inputs.get("model", _DEFAULT_MODEL)
-        if model != _DEFAULT_MODEL:
+        if model not in _ALLOWED_MODELS:
             return ToolResult(
                 success=False,
-                error=f"Unsupported Gemini Omni model {model!r}; use {_DEFAULT_MODEL}.",
+                error=f"Unsupported Gemini Omni model {model!r}; use one of {_ALLOWED_MODELS}.",
             )
         resume_video_uri = inputs.get("resume_video_uri")
         if resume_video_uri:
