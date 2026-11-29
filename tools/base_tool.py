@@ -6,6 +6,7 @@ interface for discovery, execution, cost estimation, and health reporting.
 
 from __future__ import annotations
 
+import difflib
 import functools
 import hashlib
 import inspect
@@ -150,6 +151,79 @@ import threading as _threading
 # Shared nesting counter for instrumented execute() calls (thread-local so
 # parallel tool threads don't see each other's depth).
 _EXECUTE_DEPTH = _threading.local()
+
+_BASE_PASSTHROUGH_KEYS = frozenset({"project_dir", "scene_id", "dry_run"})
+_SUFFIX_HINTS = ("_path", "_dir", "_url", "_seconds", "_ms", "_id", "_mode")
+
+
+def _suggest_input_key(missing_key: str, unknown_keys: list[str]) -> Optional[str]:
+    """Find the closest matching unknown input key for a missing required key."""
+    if not unknown_keys:
+        return None
+    matches = difflib.get_close_matches(missing_key, unknown_keys, n=1, cutoff=0.45)
+    if matches:
+        return matches[0]
+    for suffix in _SUFFIX_HINTS:
+        if missing_key.endswith(suffix):
+            for candidate in unknown_keys:
+                if candidate.endswith(suffix):
+                    return candidate
+    missing_tokens = {t for t in missing_key.split("_") if t}
+    for candidate in unknown_keys:
+        if missing_tokens & {t for t in candidate.split("_") if t}:
+            return candidate
+    return None
+
+
+def _validate_execute(fn: Callable) -> Callable:
+    """Wrap a tool's execute() with schema-aware input validation and KeyError guard."""
+    if getattr(fn, "_inputs_validated", False):
+        return fn
+
+    @functools.wraps(fn)
+    def wrapper(self, inputs: Any, *args: Any, **kwargs: Any):
+        if not isinstance(inputs, dict):
+            return ToolResult(
+                success=False,
+                error=(
+                    f"{getattr(self, 'name', self.__class__.__name__)}.execute() "
+                    f"requires a dict of inputs, got {type(inputs).__name__}."
+                ),
+            )
+
+        schema = self.input_schema or {}
+        required = list(schema.get("required") or [])
+        props = dict(schema.get("properties") or {})
+        missing = [k for k in required if k not in inputs or inputs[k] is None]
+        unknown = [
+            k
+            for k in inputs
+            if props and k not in props and k not in _BASE_PASSTHROUGH_KEYS
+        ]
+
+        if missing and unknown:
+            return ToolResult(
+                success=False,
+                error=self._format_input_error(
+                    missing, unknown, list(inputs.keys()), props
+                ),
+            )
+
+        try:
+            return fn(self, inputs, *args, **kwargs)
+        except KeyError as exc:
+            key = exc.args[0] if exc.args else None
+            if isinstance(key, str) and (key in required or key in props):
+                return ToolResult(
+                    success=False,
+                    error=self._format_input_error(
+                        [key], unknown, list(inputs.keys()), props
+                    ),
+                )
+            raise
+
+    wrapper._inputs_validated = True  # type: ignore[attr-defined]
+    return wrapper
 
 
 def _instrument_execute(fn: Callable) -> Callable:
@@ -417,8 +491,8 @@ class BaseTool(ABC):
         impl = cls.__dict__.get("execute")
         if impl is not None and not getattr(impl, "__isabstractmethod__", False):
             # Cache is outermost: a hit skips both the live call and its event
-            # emission. Instrumentation wraps the raw implementation beneath it.
-            cls.execute = _cache_execute(_instrument_execute(impl))
+            # emission. Instrumentation wraps validation + the raw implementation.
+            cls.execute = _cache_execute(_instrument_execute(_validate_execute(impl)))
 
     # --- Identity (override in subclasses) ---
     name: str = ""
@@ -604,6 +678,52 @@ class BaseTool(ABC):
         return hashlib.sha256(raw.encode()).hexdigest()
 
     # ---- Execution ----
+
+    def _format_input_error(
+        self,
+        missing: list[str],
+        unknown: list[str],
+        passed: list[str],
+        props: dict[str, Any],
+    ) -> str:
+        """Format an actionable input validation error with close-match hints."""
+        tool_label = self.name or self.__class__.__name__
+        parts = [f"Invalid inputs for {tool_label}"]
+        if missing:
+            parts.append(f"missing required key(s): {missing}")
+        if unknown:
+            parts.append(f"unrecognized key(s): {unknown}")
+        hints = []
+        for m_key in missing:
+            suggestion = _suggest_input_key(m_key, unknown)
+            if suggestion:
+                hints.append(f"did you mean {m_key!r} instead of {suggestion!r}?")
+        if hints:
+            parts.append(" ".join(hints))
+        parts.append(f"passed={passed}")
+        if props:
+            parts.append(f"valid_inputs={sorted(props)}")
+        return "; ".join(parts)
+
+    def validate_inputs(self, inputs: Any) -> Optional[str]:
+        """Validate ``inputs`` against ``self.input_schema`` required keys."""
+        if not isinstance(inputs, dict):
+            return (
+                f"{self.name or self.__class__.__name__}.execute() "
+                f"requires a dict of inputs, got {type(inputs).__name__}."
+            )
+        schema = self.input_schema or {}
+        required = list(schema.get("required") or [])
+        props = dict(schema.get("properties") or {})
+        missing = [k for k in required if k not in inputs or inputs[k] is None]
+        if not missing:
+            return None
+        unknown = [
+            k
+            for k in inputs
+            if props and k not in props and k not in _BASE_PASSTHROUGH_KEYS
+        ]
+        return self._format_input_error(missing, unknown, list(inputs.keys()), props)
 
     @abstractmethod
     def execute(self, inputs: dict[str, Any]) -> ToolResult:

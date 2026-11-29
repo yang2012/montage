@@ -7,6 +7,7 @@ offline flags inside remote worker processes.
 
 from __future__ import annotations
 
+import errno
 import os
 import shlex
 import shutil
@@ -35,6 +36,8 @@ OFFLINE_REMOTE_ENV_PREFIX = (
 
 _REACHABILITY_CACHE: dict[tuple[str, int], tuple[float, bool]] = {}
 _REACHABILITY_TTL_SECONDS = 15.0
+_LAST_PROBE_ERROR: dict[str, str] = {}
+_LAST_PROBE_BLOCKED_BY_SANDBOX: dict[str, bool] = {}
 
 
 def resolve_spark_ssh_host(explicit_host: str | None = None) -> str:
@@ -48,6 +51,18 @@ def resolve_spark_ssh_host(explicit_host: str | None = None) -> str:
 def clear_spark_reachability_cache() -> None:
     """Clear cached SSH probe state (useful in tests)."""
     _REACHABILITY_CACHE.clear()
+    _LAST_PROBE_ERROR.clear()
+    _LAST_PROBE_BLOCKED_BY_SANDBOX.clear()
+
+
+def last_spark_ssh_error(host: str | None = None) -> str | None:
+    """Return the last SSH probe error recorded for *host* (if any)."""
+    return _LAST_PROBE_ERROR.get(resolve_spark_ssh_host(host))
+
+
+def spark_ssh_blocked_by_sandbox(host: str | None = None) -> bool:
+    """Return True if the last SSH probe failed due to OS sandbox EPERM."""
+    return bool(_LAST_PROBE_BLOCKED_BY_SANDBOX.get(resolve_spark_ssh_host(host), False))
 
 
 def spark_ssh_reachable(
@@ -90,8 +105,22 @@ def spark_ssh_reachable(
             check=False,
         )
         ok = proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        if ok:
+            _LAST_PROBE_ERROR.pop(target, None)
+            _LAST_PROBE_BLOCKED_BY_SANDBOX[target] = False
+        else:
+            err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+            _LAST_PROBE_ERROR[target] = err
+            _LAST_PROBE_BLOCKED_BY_SANDBOX[target] = "operation not permitted" in err.lower()
+    except (OSError, subprocess.SubprocessError) as exc:
         ok = False
+        err = f"{type(exc).__name__}: {exc}"
+        _LAST_PROBE_ERROR[target] = err
+        _LAST_PROBE_BLOCKED_BY_SANDBOX[target] = (
+            isinstance(exc, PermissionError)
+            or getattr(exc, "errno", None) == errno.EPERM
+            or "operation not permitted" in err.lower()
+        )
 
     _REACHABILITY_CACHE[cache_key] = (now, ok)
     return ok

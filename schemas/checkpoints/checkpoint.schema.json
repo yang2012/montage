@@ -29,7 +29,22 @@
     },
     "review": {
       "type": "object",
-      "description": "Reviewer output for this stage, if any"
+      "description": "Reviewer output for this stage, if any",
+      "properties": {
+        "status": { "type": "string" },
+        "decision": { "type": "string" },
+        "rounds": { "type": "integer", "minimum": 1 },
+        "round": { "type": "integer", "minimum": 1 },
+        "checks_performed": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "critical": { "type": "array" },
+        "suggestions": { "type": "array" },
+        "nitpicks": { "type": "array" },
+        "summary": { "type": "string" }
+      },
+      "additionalProperties": true
     },
     "cost_snapshot": {
       "type": "object",

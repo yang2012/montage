@@ -30,10 +30,12 @@ the agent to re-ask the user rather than substituting a different engine.
 
 from __future__ import annotations
 
+from array import array
 import contextlib
-import json
 import hashlib
+import json
 import logging
+import math
 import secrets
 import shutil
 import subprocess
@@ -1120,9 +1122,30 @@ class VideoCompose(BaseTool):
         # art-direction declaration must exist. The distinctness review
         # ("could this be any other product's video?") stays human; what we
         # automate here is the *doctrine bypass*, not the taste call.
+        ed_for_review = edit_decisions
+        ed_subs = dict((edit_decisions or {}).get("subtitles") or {})
+        if ed_subs.get("enabled"):
+            sub_source = ed_subs.get("source")
+            if not (sub_source and Path(sub_source).exists()):
+                cues, _ = self._extract_atelier_subtitle_cues(bespoke)
+                if cues:
+                    project_dir = (
+                        entry_path.parent
+                        if (entry_path.parent / "project.json").exists()
+                        else output_path.parent.parent
+                    )
+                    srt_out = project_dir / "assets" / "subtitles.srt"
+                    try:
+                        self._write_srt_from_cues(cues, srt_out)
+                        ed_for_review = dict(edit_decisions)
+                        ed_subs["source"] = str(srt_out)
+                        ed_for_review["subtitles"] = ed_subs
+                    except Exception:
+                        pass
+
         final_review = self._run_final_review(
             output_path=output_path,
-            edit_decisions=edit_decisions,
+            edit_decisions=ed_for_review,
             proposal_packet=inputs.get("proposal_packet"),
             narration_transcript_path=inputs.get("narration_transcript_path"),
             script_text=inputs.get("script_text"),
@@ -2244,6 +2267,209 @@ class VideoCompose(BaseTool):
         except Exception:
             return None
 
+    @staticmethod
+    def _extract_atelier_subtitle_cues(
+        bespoke: dict[str, Any] | None,
+        default_fps: float = 24.0,
+    ) -> tuple[list[dict[str, Any]], float]:
+        """Extract normalized subtitle cues from an Atelier bespoke props JSON."""
+        if not isinstance(bespoke, dict):
+            return [], default_fps
+        props_path = bespoke.get("props_path")
+        if not props_path:
+            return [], default_fps
+        pp = Path(str(props_path))
+        if not pp.is_file():
+            return [], default_fps
+        try:
+            props = json.loads(pp.read_text(encoding="utf-8"))
+        except Exception:
+            return [], default_fps
+        if not isinstance(props, dict):
+            return [], default_fps
+
+        fps = float(props.get("fps") or default_fps or 24.0)
+        if fps <= 0:
+            fps = 24.0
+
+        raw_cues: Any = None
+        for key in ("subtitleCues", "subtitles", "captions", "cues", "subtitle_cues"):
+            if isinstance(props.get(key), list) and props.get(key):
+                raw_cues = props[key]
+                break
+        if not raw_cues:
+            return [], fps
+
+        cues: list[dict[str, Any]] = []
+        for item in raw_cues:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or item.get("caption") or "").strip()
+            if not text:
+                continue
+            if "startFrame" in item or "start_frame" in item:
+                sf = float(item.get("startFrame", item.get("start_frame", 0)))
+                ef = float(item.get("endFrame", item.get("end_frame", sf + fps)))
+                start_s = sf / fps
+                end_s = ef / fps
+            else:
+                start_s = float(
+                    item.get("startSeconds", item.get("start_seconds", item.get("start", 0.0)))
+                )
+                end_s = float(
+                    item.get("endSeconds", item.get("end_seconds", item.get("end", start_s + 1.0)))
+                )
+            if end_s <= start_s:
+                end_s = start_s + 0.5
+            cues.append({"start_seconds": start_s, "end_seconds": end_s, "text": text})
+        return cues, fps
+
+    @staticmethod
+    def _write_srt_from_cues(cues: list[dict[str, Any]], srt_path: Path) -> Path:
+        """Write normalized subtitle cues to a UTF-8 .srt file."""
+        def _fmt_ts(sec: float) -> str:
+            ms_total = max(0, int(round(sec * 1000)))
+            h, rem = divmod(ms_total, 3_600_000)
+            m, rem = divmod(rem, 60_000)
+            s, ms = divmod(rem, 1000)
+            return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+        blocks = []
+        for idx, cue in enumerate(cues, start=1):
+            start_ts = _fmt_ts(float(cue["start_seconds"]))
+            end_ts = _fmt_ts(float(cue["end_seconds"]))
+            blocks.append(f"{idx}\n{start_ts} --> {end_ts}\n{cue['text']}\n")
+        srt_path.parent.mkdir(parents=True, exist_ok=True)
+        srt_path.write_text("\n".join(blocks), encoding="utf-8")
+        return srt_path
+
+    @staticmethod
+    def _measure_loudnorm(
+        output_path: Path,
+        target_lufs: float = -14.0,
+    ) -> dict[str, float | None]:
+        """Measure EBU R128 integrated loudness (LUFS) and True Peak (dBTP)."""
+        def _finite_float(val: Any) -> float | None:
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return None
+            return round(f, 2) if math.isfinite(f) else None
+
+        res: dict[str, float | None] = {
+            "integrated_lufs": None,
+            "true_peak_dbtp": None,
+            "loudness_range_lu": None,
+            "target_lufs": round(float(target_lufs), 2),
+        }
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-i",
+                str(output_path),
+                "-vn",
+                "-af",
+                f"loudnorm=I={target_lufs}:TP=-1.0:LRA=11:print_format=json",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        stderr = proc.stderr or ""
+        idx = stderr.rfind('"input_i"')
+        if idx == -1:
+            return res
+        start = stderr.rfind("{", 0, idx)
+        end = stderr.find("}", idx)
+        if start == -1 or end == -1:
+            return res
+        try:
+            payload = json.loads(stderr[start : end + 1])
+        except Exception:
+            return res
+        res["integrated_lufs"] = _finite_float(payload.get("input_i"))
+        res["true_peak_dbtp"] = _finite_float(payload.get("input_tp"))
+        res["loudness_range_lu"] = _finite_float(payload.get("input_lra"))
+        return res
+
+    @staticmethod
+    def _detect_abrupt_silence_drops(
+        output_path: Path,
+        duration: float,
+    ) -> list[dict[str, float]]:
+        """Detect sudden mid-track silence drops (>=30 dB fall into <-55 dBFS within 1s)."""
+        if duration < 4.0:
+            return []
+        sample_rate = 8000
+        win_samples = int(sample_rate * 0.25)  # 250ms windows
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(output_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(sample_rate),
+                "-f",
+                "s16le",
+                "-acodec",
+                "pcm_s16le",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        pcm = array("h")
+        pcm.frombytes(proc.stdout[: len(proc.stdout) - (len(proc.stdout) % 2)])
+        n_win = len(pcm) // win_samples
+        if n_win < 16:
+            return []
+
+        win_dbs: list[float] = []
+        for w in range(n_win):
+            chunk = pcm[w * win_samples : (w + 1) * win_samples]
+            sq = sum((s / 32768.0) ** 2 for s in chunk) / win_samples
+            rms = math.sqrt(sq)
+            db = 20.0 * math.log10(max(rms, 1e-9))
+            win_dbs.append(db)
+
+        start_win = 6  # skip opening 1.5s
+        end_win = n_win - 8  # skip closing 2.0s
+        drops: list[dict[str, float]] = []
+        i = start_win
+        while i < end_win:
+            if win_dbs[i] < -55.0:
+                prev_slice = win_dbs[max(0, i - 4) : i]
+                prev_peak = max(prev_slice) if prev_slice else -120.0
+                j = i
+                while j < end_win and win_dbs[j] < -55.0:
+                    j += 1
+                after_slice = win_dbs[j : min(n_win, j + 16)]
+                after_max = max(after_slice) if after_slice else -120.0
+                if prev_peak > -35.0 and after_max > -35.0:
+                    drop_db = prev_peak - min(win_dbs[i:j])
+                    if drop_db >= 30.0:
+                        drops.append(
+                            {
+                                "start_seconds": round(i * 0.25, 2),
+                                "end_seconds": round(j * 0.25, 2),
+                                "drop_db": round(drop_db, 1),
+                            }
+                        )
+                i = j
+            else:
+                i += 1
+        return drops
+
     @classmethod
     def _tokenize(cls, text: str) -> list[str]:
         """Split text into comparable word tokens (lowercased, punctuation
@@ -2576,6 +2802,45 @@ class VideoCompose(BaseTool):
                     audio_spotcheck["issues"].append(
                         f"Max volume {max_vol:.1f} dB — possible clipping"
                     )
+
+                # EBU R128 LUFS / True Peak check
+                target_lufs = float(
+                    ((edit_decisions or {}).get("metadata") or {}).get(
+                        "loudnorm_target", -14.0
+                    )
+                )
+                ln = self._measure_loudnorm(output_path, target_lufs=target_lufs)
+                if ln["integrated_lufs"] is not None:
+                    audio_spotcheck["integrated_lufs"] = ln["integrated_lufs"]
+                    audio_spotcheck["target_lufs"] = ln["target_lufs"]
+                if ln["true_peak_dbtp"] is not None:
+                    audio_spotcheck["true_peak_dbtp"] = ln["true_peak_dbtp"]
+                    if ln["true_peak_dbtp"] > -1.0 and not audio_spotcheck["clipping_detected"]:
+                        audio_spotcheck["clipping_detected"] = True
+                        audio_spotcheck["issues"].append(
+                            f"True peak {ln['true_peak_dbtp']:.1f} dBTP exceeds -1.0 dBTP ceiling"
+                        )
+                if ln["loudness_range_lu"] is not None:
+                    audio_spotcheck["loudness_range_lu"] = ln["loudness_range_lu"]
+                if (
+                    ln["integrated_lufs"] is not None
+                    and ln["integrated_lufs"] >= -60.0
+                    and abs(ln["integrated_lufs"] - target_lufs) > 4.0
+                ):
+                    audio_spotcheck["issues"].append(
+                        f"Integrated loudness {ln['integrated_lufs']:.1f} LUFS deviates from "
+                        f"target {target_lufs:.1f} LUFS by >4 LU"
+                    )
+
+                # Abrupt mid-track silence cliff detector (>=30 dB drop into <-55 dBFS)
+                abrupt_drops = self._detect_abrupt_silence_drops(output_path, duration)
+                audio_spotcheck["abrupt_silence_drops"] = abrupt_drops
+                for drop in abrupt_drops:
+                    audio_spotcheck["issues"].append(
+                        f"Abrupt mid-track silence drop at {drop['start_seconds']:.2f}s-"
+                        f"{drop['end_seconds']:.2f}s (dropped {drop['drop_db']:.1f} dB in <1s) — "
+                        f"verify intentional dramatic pause or smooth with ducking/crossfade"
+                    )
             except Exception as e:
                 audio_spotcheck["issues"].append(f"Audio analysis error: {e}")
 
@@ -2712,11 +2977,22 @@ class VideoCompose(BaseTool):
                             # Burned-in subtitles are not detectable as streams
                             subtitle_check["subtitles_present"] = True
                             subtitle_check["coverage_ratio"] = 1.0
+                            subtitle_check["source_kind"] = "srt_file"
                         else:
-                            subtitle_check["issues"].append(
-                                "Subtitles expected but not found in output and "
-                                "no subtitle source file exists for burn-in"
+                            cues, _ = self._extract_atelier_subtitle_cues(
+                                edit_decisions.get("bespoke"),
+                                default_fps=technical_probe.get("fps") or 24.0,
                             )
+                            if cues:
+                                subtitle_check["subtitles_present"] = True
+                                subtitle_check["coverage_ratio"] = 1.0
+                                subtitle_check["cue_count"] = len(cues)
+                                subtitle_check["source_kind"] = "atelier_props"
+                            else:
+                                subtitle_check["issues"].append(
+                                    "Subtitles expected but not found in output and "
+                                    "no subtitle source file exists for burn-in"
+                                )
                 except Exception as e:
                     subtitle_check["issues"].append(f"Subtitle check error: {e}")
 
@@ -2727,6 +3003,37 @@ class VideoCompose(BaseTool):
         # as the word 'dot'" trap) that volume-based audio checks miss.
         # Only runs when caller provides both the transcript and script; when
         # skipped, issues list records that so the silence is visible.
+        if not narration_transcript_path and edit_decisions:
+            ed_meta = edit_decisions.get("metadata") or {}
+            ed_subs = edit_decisions.get("subtitles") or {}
+            cand_transcript = (
+                ed_meta.get("narration_transcript_path")
+                or ed_subs.get("transcript_path")
+            )
+            if cand_transcript and Path(str(cand_transcript)).is_file():
+                narration_transcript_path = cand_transcript
+
+        if not script_text and edit_decisions:
+            ed_meta = edit_decisions.get("metadata") or {}
+            if isinstance(ed_meta.get("script_text"), str) and ed_meta["script_text"].strip():
+                script_text = ed_meta["script_text"]
+            elif ed_meta.get("script_path") and Path(str(ed_meta["script_path"])).is_file():
+                sp = Path(str(ed_meta["script_path"]))
+                raw_script = self._read_text_file(sp)
+                if raw_script:
+                    try:
+                        parsed = json.loads(raw_script)
+                        if isinstance(parsed, dict) and isinstance(parsed.get("sections"), list):
+                            script_text = " ".join(
+                                str(sec.get("text") or "")
+                                for sec in parsed["sections"]
+                                if isinstance(sec, dict)
+                            ).strip()
+                        else:
+                            script_text = raw_script
+                    except Exception:
+                        script_text = raw_script
+
         transcript_comparison = self._compare_transcript_to_script(
             Path(narration_transcript_path) if narration_transcript_path else None,
             script_text,

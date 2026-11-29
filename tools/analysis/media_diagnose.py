@@ -53,6 +53,9 @@ _FREEZE_START_RE = re.compile(r"freeze_start:\s*(?P<start>[0-9.]+)")
 _FREEZE_END_RE = re.compile(
     r"freeze_end:\s*(?P<end>[0-9.]+).*?freeze_duration:\s*(?P<dur>[0-9.]+)"
 )
+_SCDET_RE = re.compile(
+    r"lavfi\.scd\.score:\s*(?P<score>[0-9.]+),\s*lavfi\.scd\.time:\s*(?P<time>[0-9.]+)"
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -306,6 +309,13 @@ class MediaDiagnose(BaseTool):
                 "default": 96,
                 "description": "Maximum grayscale frames decoded into memory for sharpness/luma/jump analysis.",
             },
+            "scene_cut_threshold": {
+                "type": "number",
+                "minimum": 5.0,
+                "maximum": 60.0,
+                "default": 14.0,
+                "description": "FFmpeg scdet threshold for detecting unintended intra-clip hard cuts.",
+            },
             "output_json_path": {
                 "type": "string",
                 "description": "Optional path to save the structured diagnosis report JSON.",
@@ -418,6 +428,7 @@ class MediaDiagnose(BaseTool):
         expect_no_dialogue: bool,
         check_h3_edges: bool,
         max_sample_frames: int,
+        scene_cut_threshold: float = 14.0,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         findings: list[dict[str, Any]] = []
         probe_proc = subprocess.run(
@@ -458,7 +469,7 @@ class MediaDiagnose(BaseTool):
         )
         nb_frames = int(v_stream.get("nb_frames") or round(duration_sec * fps))
 
-        # Run blackdetect + freezedetect pass
+        # Run blackdetect + freezedetect + scdet pass
         bf_proc = subprocess.run(
             [
                 "ffmpeg",
@@ -467,7 +478,7 @@ class MediaDiagnose(BaseTool):
                 "-i",
                 str(path),
                 "-vf",
-                "blackdetect=d=0.08:pic_th=0.98,freezedetect=n=-55dB:d=0.25",
+                f"blackdetect=d=0.08:pic_th=0.98,freezedetect=n=-55dB:d=0.25,scdet=t={scene_cut_threshold}",
                 "-an",
                 "-f",
                 "null",
@@ -497,6 +508,11 @@ class MediaDiagnose(BaseTool):
             {"start": s, "end": e, "duration": d}
             for s, (e, d) in zip(freeze_starts, freeze_ends)
         ]
+        scene_cuts = [
+            {"time": float(m.group("time")), "score": float(m.group("score"))}
+            for m in _SCDET_RE.finditer(stderr_log)
+            if float(m.group("time")) > 0.15
+        ]
 
         if black_intervals:
             total_black = sum(i["duration"] for i in black_intervals)
@@ -507,6 +523,17 @@ class MediaDiagnose(BaseTool):
                     "message": f"Detected {len(black_intervals)} black interval(s) totaling {total_black:.2f}s.",
                 }
             )
+            if duration_sec >= 1.5 and any(
+                i["end"] >= duration_sec - 0.15 and i["duration"] >= 0.15 and i["start"] > 0.5
+                for i in black_intervals
+            ):
+                findings.append(
+                    {
+                        "code": "premature_tail_black",
+                        "severity": "WARN",
+                        "message": "Clip fades or cuts to black before its end; verify against intended ending.",
+                    }
+                )
         if freeze_intervals:
             total_freeze = sum(i["duration"] for i in freeze_intervals)
             if total_freeze >= max(0.35, duration_sec * 0.25):
@@ -517,6 +544,20 @@ class MediaDiagnose(BaseTool):
                         "message": f"Detected {len(freeze_intervals)} static/frozen interval(s) totaling {total_freeze:.2f}s.",
                     }
                 )
+        scdet_cut_flagged = False
+        if scene_cuts:
+            scdet_cut_flagged = True
+            times_str = ", ".join(f"{c['time']:.2f}s(score={c['score']:.1f})" for c in scene_cuts[:5])
+            findings.append(
+                {
+                    "code": "intra_clip_hard_cut",
+                    "severity": "WARN",
+                    "message": (
+                        f"FFmpeg scdet detected {len(scene_cuts)} intra-clip scene cut(s) at {times_str}; "
+                        "check for unintended internal cut or jump."
+                    ),
+                }
+            )
 
         # Decode downscaled grayscale frames in-memory for luma, tile blur, and cut-jump checks
         sample_w = min(320, max(64, width))
@@ -574,7 +615,12 @@ class MediaDiagnose(BaseTool):
                 video_signal["duplicate_step_ratio"] = round(dup_ratio, 4)
                 video_signal["median_step_mad"] = round(med_jump, 3)
                 video_signal["max_step_mad"] = round(max_jump, 3)
-                if stride == 1 and max_jump > 28.0 and max_jump > max(4.5 * med_jump, 28.0):
+                if (
+                    not scdet_cut_flagged
+                    and stride == 1
+                    and max_jump > 28.0
+                    and max_jump > max(4.5 * med_jump, 28.0)
+                ):
                     findings.append(
                         {
                             "code": "intra_clip_hard_cut",
@@ -607,6 +653,7 @@ class MediaDiagnose(BaseTool):
             "has_audio": a_stream is not None,
             "black_intervals": black_intervals,
             "freeze_intervals": freeze_intervals,
+            "scene_cuts": scene_cuts,
             "video_signal": video_signal,
             "audio": audio_metrics,
         }
@@ -628,6 +675,7 @@ class MediaDiagnose(BaseTool):
             expect_no_dialogue = bool(inputs.get("expect_no_dialogue", False))
             check_h3_edges = bool(inputs.get("check_h3_audio_edges", True))
             max_sample_frames = int(inputs.get("max_sample_frames", 96))
+            scene_cut_threshold = float(inputs.get("scene_cut_threshold", 14.0))
 
             if ext in IMAGE_EXTS:
                 metrics, findings = self._diagnose_image(path)
@@ -646,6 +694,7 @@ class MediaDiagnose(BaseTool):
                     expect_no_dialogue=expect_no_dialogue,
                     check_h3_edges=check_h3_edges,
                     max_sample_frames=max_sample_frames,
+                    scene_cut_threshold=scene_cut_threshold,
                 )
             else:
                 return ToolResult(

@@ -116,7 +116,7 @@ Minor prompt refinements inside an already approved provider/model path do not r
 
 ### Re-log Changed Decisions (Binding)
 
-The `decision_log` is the board's Decisions rail and the run's audit trail. It is **append-only history, not a scratchpad.** When a choice you already logged changes mid-run — the user swaps the voice, you switch provider/model/runtime/music, or a fallback overrides an earlier pick — you MUST **append a new `decision_log` entry** for the new choice, reusing the **same `category` AND the same `subject`** (e.g. `category: "voice_selection"`, `subject: "Narration TTS provider"`), with the superseded option moved into `options_considered` and `rejected_because` noting it was changed.
+The `decision_log` is the board's Decisions rail and the run's audit trail. It is **append-only history, not a scratchpad.** When a choice you already logged changes mid-run — the user swaps the voice, you switch provider/model/runtime/music, or a fallback overrides an earlier pick — you MUST **append a new `decision_log` entry** for the new choice, reusing the **same `category` AND the same `subject`** (e.g. `category: "voice_selection"`, `subject: "Narration TTS provider"`), with the superseded option moved into `options_considered` and `rejected_because` noting it was changed. Use `lib.checkpoint.log_decision()` to append and auto-record the superseded option atomically.
 
 Editing only a downstream artifact (the `asset_manifest`, a prop) while leaving the old decision in the log is a defect: the board keeps showing the stale choice (e.g. `voice → openai_onyx` after the user moved to Chirp3). The board identifies a decision by its **(category, subject) pair** and renders the latest entry for that pair as current (tagged "revised") — so the fix is to append the new entry with an identical `subject`, never to silently mutate the old one or reword the subject (a reworded subject reads as a different decision and both will show). Keeping distinct decisions in one category (e.g. TTS vs image `provider_selection`) is exactly why the pair, not the category alone, is the key. This applies at every stage, not just `idea`.
 
@@ -241,6 +241,10 @@ music_library/
 
 If the folder has tracks, the proposal and asset stages should present them as options alongside generated music. See the proposal-director and asset-director skills for details.
 
+## Voice Library
+
+Approved 5–7s zero-shot TTS reference anchors are persisted in `voice_library/` (gitignored) and managed via the `voice_library` tool (`operation="list"` / `"save"`). Check `voice_library` before running fresh voice auditions, present 3–5 unlabelled blind A/B candidates when auditioning new voices, and save newly approved references back to `voice_library/` for cross-project reuse.
+
 ## Available Pipelines
 
 | Pipeline | Best For | Stability |
@@ -280,7 +284,15 @@ The summary returns four fields the agent should translate into plain language:
 - `composition_runtimes` — booleans for `ffmpeg`, `remotion`, `hyperframes`. This is the source of truth for the "Present Both Composition Runtimes (HARD RULE)" check.
 - `capabilities[]` — one entry per capability family with `configured / total` counts and provider lists. Ready-made for the "N of M configured" menu.
 - `setup_offers[]` — unavailable tools whose install is a 1-minute env-var fix. Lead with these when offering upgrades.
-- `runtime_warnings[]` — specific signals like "hyperframes: npm package not resolvable". Surface these to the user verbatim — they're the kind of silent-failure bugs that break the governance contract.
+- `runtime_warnings[]` — specific signals like "hyperframes: npm package not resolvable" or `sandbox_network_blocked`. Surface these to the user verbatim — they're the kind of silent-failure bugs that break the governance contract.
+
+### Network & Sandbox Preflight Rule (MANDATORY)
+
+`provider_menu_summary()` actively probes configured local/LAN GPU services (`COMFYUI_*`, `COMFYUI_SUPERVISOR_URL`, `SPARK_SSH_HOST`) and `npx hyperframes`.
+
+- **Always use `.venv/bin/python`** when bare `python` is unavailable or missing project dependencies.
+- If `runtime_warnings` contains **`sandbox_network_blocked`** (or reports `Operation not permitted` / `hyperframes: npm package ... timeout` while LAN/local GPU endpoints are configured in `.env`), **the preflight ran inside a network-isolated sandbox and is incomplete/invalid**.
+- **Action required:** Immediately re-run `provider_menu_summary()` with network/LAN access enabled (`BypassSandbox: true` / unsandboxed) **before** presenting the Provider Menu, selecting `render_runtime`, or proposing cloud-only fallbacks. Never treat local H3, VoxCPM2, or HyperFrames as unavailable based on a sandbox-blocked preflight.
 
 Then, for deeper inspection (only when the summary isn't enough):
 
@@ -721,6 +733,7 @@ The `.agents/skills/` directory is large. When you're not coming in through a to
 ## What Not To Do
 
 - **Do not bypass the pipeline.** Never write ad-hoc scripts to call tools directly. All production goes through pipeline stages with director skills. See Rule Zero.
+- **Do not blindly retry a failing tool call in a tight batch loop.** On the first `ToolResult(success=False)` or exception, inspect the error and input schema before issuing any further calls.
 - **Do not call generation tools without reading their Layer 3 skill.** Check the tool's `agent_skills` field, read the referenced skill, then craft your prompts using that guidance.
 - **Do not skip stage director skills.** Before executing any pipeline stage, read its director skill. The skill contains the quality bar, the workflow, and the review criteria.
 - Do not use deleted legacy names such as `tts_cloud`, `tts_engine`, or `video_gen`.

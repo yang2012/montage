@@ -71,6 +71,26 @@ text, conversational edit, or a clip longer than `8.708s`. Switching away from
 the local default is a provider change: announce it first and log it
 (`category: "provider_selection"`), never let it happen silently.
 
+#### Complex-Shot Keyframe-First & H3 Native-Audio Hygiene
+
+- **Keyframe-first for `keyframe_first: true` (multi-subject, dialogue, complex blocking):** Always generate the 16:9 keyframe still first, inspect it (or present hero/complex keyframes), and lock it via `i2va-firstframe` (`first_frame_path`) rather than running unanchored `ref2va`/`multi-ref-turbo`.
+- **TTS-overridden shots (`voxcpm2_local_tts` / external dialogue):** In H3 video prompts, explicitly state `No speech, no vocalization, no whispers; pure diegetic ambience only` in `overall_soundscape`, and run `clip_qc` / `media_diagnose` with `expect_no_dialogue: true`. Any clip flagged with `possible_invented_speech` MUST have its native audio muted (or stem-separated) before mixing — never layer raw H3 babble beneath voiceover.
+
+#### Mandatory Batch Clip QC & 540p Rough-Cut Preview Before Assets Gate
+
+Before writing `checkpoint_assets.json` (`awaiting_human`), run `clip_qc` across all generated video clips to extract start/mid/end frames, run `scdet` cut detection and native-audio screening, and produce a 540p `rough_cut_preview.mp4` for human motion inspection:
+
+```python
+clip_qc.execute({
+    "clips": [{"path": "projects/demo/assets/video/sc_01.mp4", "scene_id": "sc_01", "expect_no_dialogue": True}],
+    "output_dir": "projects/demo/assets/previews/qc",
+    "build_contact_sheet": True,
+    "build_rough_cut": True,
+})
+```
+
+Present the contact sheets AND `rough_cut_preview.mp4` at the `assets` gate. Reroll any clip marked `recommendation: "reroll"` (`intra_clip_hard_cut`, `premature_tail_black`, subject cloning, text artifacts) before advancing to `edit`.
+
 ### 1. Prioritize Source Selects
 
 Start with:
@@ -93,7 +113,7 @@ If `proposal_packet.metadata.motion_required = true`, actual moving footage or g
 Before batch-generating support assets, produce one sample of each expensive generated type and show the user:
 
 1. **Generated insert sample** (if using `image_selector` or `video_selector`): Generate one representative visual. Confirm it complements the source footage before batching.
-2. **Music sample** (try `pixabay_music` first — free, searchable by mood/BPM; fall back to `freesound_music` for cues and ambience; only reach for `music_gen` when the search tools miss the brief): sample or retrieve a short clip. Confirm mood and energy match the beat plan.
+2. **Music & voice blind A/B sample** (check `voice_library` first for approved voices; for new narration/dialogue voices, generate **3–5 unlabelled candidates `Voice A/B/C...`** for the user to choose by ear; for music, try `pixabay_music` / `music_library` first, then `freesound_music`, and only reach for `music_gen` when search misses the brief): present **2–3 × 15s climax excerpts** for blind A/B comparison so mood and energy match the beat plan. Save any newly approved 7s reference voice to `voice_library` (`operation="save"`).
 
 If `motion_required = true`, the representative visual must be a video clip sample, not a still image sample.
 

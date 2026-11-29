@@ -44,8 +44,18 @@ write_checkpoint(
     stage_name,        # e.g., "idea"
     status,            # "completed" or "awaiting_human"
     artifacts,         # {"brief": {...}} — the stage's output
+    review={           # Required non-empty review record with evidence
+        "status": "passed",
+        "rounds": 1,
+        "checks_performed": ["schema_validation", "focus_items"],
+        "critical": [],
+        "suggestions": [],
+    },
 )
 ```
+
+- **Always pass a non-empty `review` dict** containing `status` (or `decision`), `rounds`, and `checks_performed` listing the actual verification steps run. Empty `{}` reviews are rejected by `write_checkpoint()`.
+- **Append-only decision updates**: whenever a voice anchor, music track, provider, or render setting changes mid-run, call `log_decision(...)` from `lib.checkpoint` reusing the exact `(category, subject)` pair so `decision_log.json` and the Backlot board never show stale choices.
 
 The checkpoint utility will:
 - Validate the artifact against its schema
@@ -156,7 +166,12 @@ When `human_approval_default: true`:
 
    **Do not render a draft/full composition to earn this review.** The review
    surface is the filmstrip populated with per-scene assets — stock picks,
-   generated stills, narration waveforms — *not* a rendered video. For scenes
+   generated stills, narration waveforms — *not* a rendered Remotion/HyperFrames
+   video. Exception for motion-led generated video clip batches: running
+   `clip_qc` to produce **3-point start/mid/end contact sheets** and a lightweight
+   **540p FFmpeg `rough_cut_preview.mp4`** is a mandatory asset-inspection aid
+   before the assets gate (distinct from the final Remotion/HyperFrames
+   composition render, which still belongs to `compose`). For scenes
    whose "asset" is a bespoke/atelier composition (no thumbnailable file), the
    agent writes one **per-scene review still** to
    `projects/<id>/snapshots/<scene_id>.png` (a `remotion still` at a

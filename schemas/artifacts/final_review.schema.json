@@ -71,6 +71,21 @@
             "unexpected_silence": { "type": "boolean" },
             "clipping_detected": { "type": "boolean" },
             "mix_intelligible": { "type": "boolean" },
+            "integrated_lufs": { "type": "number" },
+            "true_peak_dbtp": { "type": "number" },
+            "loudness_range_lu": { "type": "number" },
+            "target_lufs": { "type": "number" },
+            "abrupt_silence_drops": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "start_seconds": { "type": "number" },
+                  "end_seconds": { "type": "number" },
+                  "drop_db": { "type": "number" }
+                }
+              }
+            },
             "issues": {
               "type": "array",
               "items": { "type": "string" }
@@ -112,6 +127,8 @@
             "subtitles_present": { "type": "boolean" },
             "coverage_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
             "timing_drift_detected": { "type": "boolean" },
+            "cue_count": { "type": "integer", "minimum": 0 },
+            "source_kind": { "type": "string" },
             "issues": {
               "type": "array",
               "items": { "type": "string" }

@@ -394,6 +394,13 @@ class ToolRegistry:
         # they're the signal the runtime-selection contract depends on.
         comp_runtimes: dict[str, bool] = {}
         runtime_warnings: list[str] = []
+        seen_warnings: set[str] = set()
+
+        def add_warning(msg: str) -> None:
+            if msg not in seen_warnings:
+                seen_warnings.add(msg)
+                runtime_warnings.append(msg)
+
         vc = self._tools.get("video_compose")
         if vc is not None:
             info = vc.get_info()
@@ -406,15 +413,72 @@ class ToolRegistry:
             hf_info = hf.get_info()
             rc = hf_info.get("hyperframes_runtime") or {}
             for reason in rc.get("reasons") or []:
-                runtime_warnings.append(f"hyperframes: {reason}")
+                add_warning(f"hyperframes: {reason}")
 
         diagram_gen = self._tools.get("diagram_gen")
         if diagram_gen is not None:
             operation_statuses = diagram_gen.get_info().get("operation_statuses") or {}
             if operation_statuses.get("mermaid") != "available":
-                runtime_warnings.append(
+                add_warning(
                     "diagram_gen: Mermaid CLI (mmdc) is unavailable; install with "
                     "npm install -g @mermaid-js/mermaid-cli"
+                )
+
+        # Surface OS sandbox network blocks (EPERM) and unreachable configured
+        # local/LAN endpoints so preflight never silently drops local GPU tools.
+        has_spark_local = False
+        for tool in self._tools.values():
+            if getattr(tool, "provider", None) == "spark_local":
+                has_spark_local = True
+            client = getattr(tool, "_client", None)
+            if (
+                client is not None
+                and hasattr(client, "server_url")
+                and hasattr(client, "last_probe_blocked_by_sandbox")
+            ):
+                if client.last_probe_blocked_by_sandbox:
+                    add_warning(
+                        f"sandbox_network_blocked: ComfyUI probe to {client.server_url} "
+                        "failed with Operation not permitted (EPERM). Preflight ran "
+                        "inside a network-isolated sandbox -- re-run preflight with "
+                        "network/LAN access enabled before treating local GPU tools as unavailable."
+                    )
+                if (
+                    getattr(client, "last_supervisor_probe_blocked_by_sandbox", False)
+                    and getattr(client, "supervisor_url", None)
+                ):
+                    add_warning(
+                        f"sandbox_network_blocked: ComfyUI supervisor probe to {client.supervisor_url} "
+                        "failed with Operation not permitted (EPERM). Preflight ran "
+                        "inside a network-isolated sandbox -- re-run preflight with "
+                        "network/LAN access enabled."
+                    )
+                elif (
+                    not client.last_probe_blocked_by_sandbox
+                    and not getattr(client, "is_default_url", True)
+                    and tool.get_status() == ToolStatus.UNAVAILABLE
+                    and getattr(client, "last_probe_error", None)
+                    and not (
+                        callable(getattr(client, "supervisor_reachable", None))
+                        and client.supervisor_reachable()
+                    )
+                ):
+                    short_err = " ".join(str(client.last_probe_error).split())[:160]
+                    add_warning(
+                        f"comfyui: configured endpoint {client.server_url} is unreachable "
+                        f"({short_err}). Verify the LAN/local ComfyUI service is running and reachable."
+                    )
+
+        if has_spark_local:
+            from tools._spark_ssh import resolve_spark_ssh_host, spark_ssh_blocked_by_sandbox
+
+            if spark_ssh_blocked_by_sandbox():
+                host = resolve_spark_ssh_host()
+                add_warning(
+                    f"sandbox_network_blocked: SSH probe to DGX Spark host '{host}' "
+                    "failed with Operation not permitted (EPERM). Preflight ran "
+                    "inside a network-isolated sandbox -- re-run preflight with "
+                    "network/LAN access enabled before treating Spark local tools as unavailable."
                 )
 
         # Capabilities rollup (configured/total + provider lists).
@@ -498,7 +562,7 @@ class ToolRegistry:
 
             for entry in bucket.get("available", []) + bucket.get("unavailable", []):
                 if entry.get("resource_profile_note"):
-                    runtime_warnings.append(
+                    add_warning(
                         f"{entry.get('name')}: {entry.get('resource_profile_note')}"
                     )
 

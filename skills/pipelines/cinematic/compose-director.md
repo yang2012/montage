@@ -85,6 +85,10 @@ The mix should allow:
 - clear dialogue or narration,
 - controlled music swells.
 
+- **Platform-standard LUFS & True Peak mastering:** Target **`-14 LUFS`** integrated loudness (or explicit `edit_decisions.metadata.loudnorm_target`) with True Peak **`<= -1.0 dBTP`**. Inspect `final_review.checks.audio_spotcheck` (`integrated_lufs`, `true_peak_dbtp`, `abrupt_silence_drops`).
+- **Call out bold audio/visual transitions:** Any flagged `abrupt_silence_drops` or intentional silence cliff MUST either be smoothed with crossfade/sub-bass fill or explicitly highlighted with exact timestamps (`e.g. 1:37–1:38`) and a short preview clip when presenting the master.
+- **Re-log late swaps:** If voiceover or BGM changes during compose/mastering, append a `log_decision()` entry with the matching `(category, subject)` before checkpointing.
+
 ### 3. Verify The Final Mood
 
 Check:

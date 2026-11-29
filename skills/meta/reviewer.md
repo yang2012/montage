@@ -88,6 +88,16 @@ Count findings by severity:
 
 ### Step 7: Record Review
 
+**Evidence Requirement (`checks_performed`, MANDATORY):** Every checkpoint's `review` payload MUST be non-empty and include `checks_performed` listing the concrete checks and methods executed (e.g., `"clip_qc start/mid/end contact sheets"`, `"media_diagnose speech-band screening"`, `"ffprobe + loudnorm LUFS check"`), never a bare `"status": "passed"` or `{}`.
+
+**Mandatory Video Assets QC Gate:** For any pipeline generating video clips, the `assets` stage review MUST verify three mandatory artifacts before marking `passed`:
+1. Per-clip **start / mid / end** 3-point frame inspection (`clip_qc` contact sheets — never static single-frame thumbnails alone).
+2. **Native audio track screening** (`media_diagnose` / `clip_qc` with `expect_no_dialogue: true` on TTS-overridden shots) to ensure no invented babble/foreign speech leaks into the mix.
+3. **540p `rough_cut_preview.mp4` motion review** presented to the user alongside contact sheets at the `assets` gate.
+Missing any of these three checks is **CRITICAL** — run `clip_qc` and fix/reroll flagged clips before checkpointing `assets`.
+
+**Suspicious Clean Streak Rule:** In generative pipelines (`cinematic`, `animated-explainer`, `animation`, `short-drama`, `character-animation`), if 3 or more consecutive stages pass Round 1 with `0 critical` and `0 suggestions`, treat that streak as a shallow-review warning signal and run a targeted second-angle adversarial check (visual continuity/cloning defects, native-audio contamination, timing drift, or abrupt silence drops) before signing off.
+
 Structure your review as:
 
 ```

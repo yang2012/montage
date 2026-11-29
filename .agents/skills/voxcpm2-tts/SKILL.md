@@ -26,6 +26,8 @@ description: |
    Normal zero-shot clones shift pitch by `+4` to `+26 Hz`, while incompatible reference clips can collapse pitch/timbre completely. Audition one short line with a fixed `seed` before batching a full scene.
 8. **Never use `prompt_wav_path` continuation mode**
    VoxCPM2's continuation mode (`prompt_wav_path` + `prompt_text`) reads stage directions aloud 18/18 times and flattens prosody. `voxcpm2_local_tts` exclusively uses zero-shot `reference_wav_path` (or explicit audition-only `voice_mode: "unconditioned"` when no reference exists yet).
+9. **Blind A/B auditions & global `voice_library` persistence**
+   Before auditioning from scratch, query `voice_library` (`operation: "list"`) for an existing approved 7s reference anchor. When auditioning a new voice, generate **3–5 unlabelled candidates (`Voice A/B/C...`)** on the same line and let the user select by ear—never choose a voice timbre unilaterally. Save newly approved 7s references with `voice_library` (`operation: "save"`).
 
 ## Usage Examples
 

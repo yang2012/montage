@@ -51,6 +51,8 @@ Recommended metadata keys:
 
 ### 5. 5-Aspect Scene-Plan Checklist
 
+- **Complex-shot `keyframe_first: true` tagging (mandatory for generative video):** Any shot involving multiple interacting subjects, character dialogue/over-the-shoulder framing, close-up hand/prop continuity, or intricate blocking MUST set `keyframe_first: true` in its scene metadata. Unconstrained reference-only video generation (`ref2va` / `multi-ref-turbo`) without a locked first frame fails ~50% of complex shots; marking `keyframe_first: true` routes `assets` to generate and lock the still keyframe first before `i2va-firstframe` video synthesis.
+
 > Every scene beat — and especially every hero frame — must specify all five aspects. Cinematic relies on a small number of memorable frames; vague hero-frame specs are the single most common failure mode and produce unpredictable model output. Marking an aspect as N/A is allowed but must be explicit (e.g., "no subject — establishing scenery shot"). Silent omission is forbidden.
 >
 > 1. **Subject** — type + key visual attributes; if multiple, how to disambiguate. For hero frames, identity must be anchored verbatim across shots.

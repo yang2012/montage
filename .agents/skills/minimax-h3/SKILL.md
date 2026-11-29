@@ -112,6 +112,9 @@ Local open-weight H3 runs **without** MiniMax's cloud prompt rewriter, so Qwen3-
 - **`actor_count_lock`**: Injects `EXACT N CHARACTERS — NO DUPLICATES.` into `summary:` to suppress phantom background extras.
 - **`location_picture_indices`**: Marks 1-based `<Picture K>` slots that are environment/location plates, adding `do not inherit its framing, camera angle, or color grade`.
 - **Silent listener rule**: When multiple actors are visible and only one speaks, state positively that non-speaking actors keep resting closed/still lips (`Visible listeners keep lips closed at rest; do not mouth off-screen or other speakers' lines`).
+- **Mandatory keyframe-first rule for complex shots (`i2va-firstframe`)**: Multi-subject shots, over-the-shoulder dialogue, and complex blocking fail ~50% of the time under unanchored `ref2va`/`multi-ref-turbo` vs ~12.5% when anchored to an approved keyframe via `i2va-firstframe`. Generate and approve the 16:9 keyframe still first, then lock `first_frame_path`.
+- **TTS-overridden shot audio hygiene**: When voiceover or cloned dialogue (`voxcpm2_local_tts`) will replace native speech, explicitly write `No speech, no vocalization, no whispers; pure diegetic ambience only` in `overall_soundscape`, run `clip_qc` / `media_diagnose` (`expect_no_dialogue: True`), and mute or stem-separate any clip with `possible_invented_speech` before mixing.
+- **Batch screening**: Always run `clip_qc` across generated H3 clips (start/mid/end contact sheets, `scdet` cut check, 540p `rough_cut_preview.mp4`) before the assets gate.
 - **Falsified anti-patterns (do NOT use)**:
   - Decapitated 3-view character sheets showed zero consistency gain across 14 A/B pairs.
   - Realism skin LoRAs degraded H3 output compared to `LoRA 0` control.

@@ -33,6 +33,9 @@ If a look, line, or gesture is doing the work, let it live. Do not over-cover it
 
 Ambience, impacts, dropouts, and music changes should help create momentum between scenes.
 
+- **Default to ducking/crossfade; call out bold dropouts explicitly:** Do not insert hard `-90 dB` full-silence cliffs unannounced. Prefer smooth exponential crossfades or low-pass/sub-bass tension beds under transitions. Whenever a dramatic silence dropout, hard cut, or radical style shift is intentionally authored, list its exact timestamp range (e.g., `1:37–1:38`) in the edit/compose handoff and call it out for the user to audition directly.
+- **Re-log mid-run voice or music changes:** If voice anchors or music cues are swapped after proposal, append the updated choice via `lib.checkpoint.log_decision()` using the exact same `(category, subject)` pair.
+
 ### 4. Use Metadata For Timing Logic
 
 Recommended metadata keys:

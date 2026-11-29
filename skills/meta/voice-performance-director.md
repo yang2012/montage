@@ -69,6 +69,12 @@ Section-level delivery cues:
 - Offline/basic voices: rely on punctuation, shorter sentences, and explicit
   segment splitting because provider-level emotion controls may be unavailable.
 
+## Blind Voice Audition & Global Voice Library Protocol
+
+- **Check `voice_library` before auditioning from scratch:** Call `voice_library` (`operation="list"`) at proposal/sample time. If an approved reference anchor already matches the brief's language, gender, and register, offer it directly to the user for reuse.
+- **Never pick a new voice timbre on the user's behalf:** When auditioning new voices, generate **3–5 unlabelled candidate takes** (`Voice A`, `Voice B`, `Voice C`, ...) using the same representative test sentence and present them neutrally (no steering adjectives like "warmest" or "best") so the user chooses by ear.
+- **Persist approved references globally:** Once the user approves a new 5–7s reference voice anchor, save it via `voice_library` (`operation="save"`) with `role`, `language`, `tone`, `provider`, `seed`, and `source_project` metadata so future projects can reuse it immediately.
+
 ## Sample Gate
 
 Before batch narration generation:

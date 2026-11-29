@@ -75,6 +75,8 @@ Before starting proposal work, check if a VideoAnalysisBrief exists for this pro
 sample BEFORE full production. This is critical for cinematic work — mood mismatches are
 expensive to fix downstream. Present with visual + audio + music.
 
+- **Blind A/B voice & music selection:** Never lock a newly auditioned narration voice or music track silently on the user's behalf. First check `voice_library` (`operation="list"`) for reusable approved references; if auditioning new voices, present **3–5 unlabelled voice candidates (`Voice A/B/C...`)** for the user to pick by ear. For music, surface **2–3 × 15s climax excerpts** for side-by-side comparison before locking the track.
+
 **When no VideoAnalysisBrief is present:** Skip this step and proceed normally.
 
 ### Step 1: Absorb the Research

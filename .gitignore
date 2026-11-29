@@ -38,6 +38,9 @@ corpus/
 # User music library (personal royalty-free tracks — not part of repo)
 music_library/
 
+# User voice reference library (approved zero-shot TTS reference clips — not part of repo)
+voice_library/
+
 # Environment & credentials
 .env
 .env.local

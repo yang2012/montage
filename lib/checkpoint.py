@@ -7,6 +7,8 @@ checkpoints to resume pipelines and to present state at human checkpoints.
 from __future__ import annotations
 
 import json
+import logging
+import os
 from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
@@ -439,6 +441,118 @@ def _merge_decision_log(
         json.dump(existing, f, indent=2)
 
 
+def log_decision(
+    pipeline_dir: Path,
+    project_id: str,
+    *,
+    stage: str,
+    category: str,
+    subject: str,
+    options_considered: list[dict[str, Any]],
+    selected: str,
+    reason: str,
+    decision_id: Optional[str] = None,
+    user_visible: bool = True,
+    user_approved: bool = False,
+    confidence: float = 0.85,
+) -> dict[str, Any]:
+    """Append a decision (or revised decision) atomically to decision_log.json.
+
+    When an earlier entry exists for the same ``(category, subject)`` with a
+    different ``selected`` option and that previous selection is not already in
+    ``options_considered``, this helper appends the superseded option with a
+    ``rejected_because`` note so the append-only revision contract stays valid.
+    """
+    log_path = _decision_log_path(pipeline_dir, project_id)
+    if log_path.exists():
+        with open(log_path, encoding="utf-8") as f:
+            doc = json.load(f)
+    else:
+        doc = {
+            "version": "1.0",
+            "project_id": project_id,
+            "decisions": [],
+        }
+
+    decisions: list[dict[str, Any]] = list(doc.get("decisions") or [])
+    existing_ids = {d.get("decision_id") for d in decisions if isinstance(d, dict)}
+
+    if not decision_id:
+        idx = len(decisions) + 1
+        while f"d-{idx:03d}" in existing_ids:
+            idx += 1
+        decision_id = f"d-{idx:03d}"
+
+    opts = [dict(o) for o in options_considered]
+    opt_ids = {o.get("option_id") for o in opts}
+    prior = next(
+        (
+            d
+            for d in reversed(decisions)
+            if isinstance(d, dict)
+            and d.get("category") == category
+            and d.get("subject") == subject
+        ),
+        None,
+    )
+    if prior is not None:
+        prev_selected = prior.get("selected")
+        if prev_selected and prev_selected != selected and prev_selected not in opt_ids:
+            prev_label = prev_selected
+            for prev_opt in prior.get("options_considered") or []:
+                if isinstance(prev_opt, dict) and prev_opt.get("option_id") == prev_selected:
+                    prev_label = str(prev_opt.get("label") or prev_selected)
+                    break
+            opts.append(
+                {
+                    "option_id": str(prev_selected),
+                    "label": prev_label,
+                    "score": 0.5,
+                    "reason": "Previously selected option",
+                    "rejected_because": f"Superseded by {selected} at stage {stage}",
+                }
+            )
+
+    entry: dict[str, Any] = {
+        "decision_id": decision_id,
+        "stage": stage,
+        "category": category,
+        "subject": subject,
+        "options_considered": opts,
+        "selected": selected,
+        "reason": reason,
+        "user_visible": bool(user_visible),
+        "user_approved": bool(user_approved),
+        "confidence": float(confidence),
+    }
+
+    updated = {
+        "version": doc.get("version", "1.0"),
+        "project_id": doc.get("project_id", project_id),
+        "decisions": [*decisions, entry],
+    }
+    try:
+        validate_artifact("decision_log", updated)
+    except Exception as exc:
+        raise CheckpointValidationError(
+            f"Decision log failed schema validation: {exc}"
+        ) from exc
+
+    def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, target)
+
+    _atomic_write_json(log_path, updated)
+    artifacts_copy = pipeline_dir / project_id / "artifacts" / "decision_log.json"
+    if artifacts_copy.exists():
+        _atomic_write_json(artifacts_copy, updated)
+
+    return entry
+
+
 def write_checkpoint(
     pipeline_dir: Path,
     project_id: str,
@@ -452,6 +566,7 @@ def write_checkpoint(
     human_approval_required: bool = False,
     human_approved: bool = False,
     review: Optional[dict] = None,
+    require_review: bool = False,
     cost_snapshot: Optional[dict] = None,
     error: Optional[str] = None,
     metadata: Optional[dict] = None,
@@ -521,6 +636,34 @@ def write_checkpoint(
         status,
     )
 
+    if status in {"completed", "awaiting_human"}:
+        if review is not None:
+            if not isinstance(review, dict) or not review:
+                raise CheckpointValidationError(
+                    f"Checkpoint review for stage {stage!r} must be a non-empty object."
+                )
+            has_verdict = (
+                isinstance(review.get("status"), str) and bool(review["status"].strip())
+            ) or (
+                isinstance(review.get("decision"), str) and bool(review["decision"].strip())
+            )
+            if not has_verdict:
+                raise CheckpointValidationError(
+                    f"Checkpoint review for stage {stage!r} must include a non-empty "
+                    f"'status' or 'decision' field."
+                )
+        elif require_review:
+            raise CheckpointValidationError(
+                f"Review record is required when require_review=True for stage {stage!r} "
+                f"(status={status!r})."
+            )
+        elif pipeline_type not in {None, "unknown", "framework-smoke"}:
+            logging.getLogger(__name__).warning(
+                "Writing %s checkpoint for stage %r without a review record.",
+                status,
+                stage,
+            )
+
     checkpoint = {
         "version": "1.0",
         "project_id": project_id,
@@ -581,7 +724,6 @@ def write_checkpoint(
     # Preserve run history: a superseded completed/awaiting_human checkpoint
     # is copied to history/ (stage versioning, gate audit trail, replay).
     _archive_superseded_checkpoint(path, stage)
-    import os
     os.replace(tmp_path, path)
 
     return path

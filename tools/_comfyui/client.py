@@ -7,6 +7,7 @@ download artifacts.  Used by comfyui_image, comfyui_video, and comfyui_music.
 from __future__ import annotations
 
 import copy
+import errno
 import inspect
 import ipaddress
 import json
@@ -24,6 +25,33 @@ import requests
 _ORIG_REQUESTS_GET = requests.get
 _ORIG_REQUESTS_POST = requests.post
 _PROBE_CACHE_TTL_S = 10.0
+_NO_PROXIES: dict[str, None] = {"http": None, "https": None, "all": None}
+
+
+def is_sandbox_permission_error(exc: BaseException | str) -> bool:
+    """Return True when an exception or message indicates OS sandbox EPERM."""
+    if isinstance(exc, str):
+        return "operation not permitted" in exc.lower()
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(cur, PermissionError) or getattr(cur, "errno", None) == errno.EPERM:
+            return True
+        if "operation not permitted" in str(cur).lower():
+            return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
 
 
 def _is_private_or_loopback_url(url: str) -> bool:
@@ -163,6 +191,10 @@ class ComfyUIClient:
         # callers don't have to treat wall time as GPU time.
         self.last_timing: dict[str, Any] | None = None
         self._probe_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
+        self.last_probe_error: str | None = None
+        self.last_probe_blocked_by_sandbox: bool = False
+        self.last_supervisor_probe_error: str | None = None
+        self.last_supervisor_probe_blocked_by_sandbox: bool = False
 
     @property
     def supervisor_url(self) -> str | None:
@@ -178,6 +210,12 @@ class ComfyUIClient:
             return "comfyui-hd2k.service"
         return "comfyui.service"
 
+    @staticmethod
+    def _proxies_for_url(url: str) -> dict[str, None] | None:
+        if _is_private_or_loopback_url(url):
+            return dict(_NO_PROXIES)
+        return None
+
     def supervisor_reachable(self) -> bool:
         """True when a Spark executor supervisor is configured and alive."""
         sup = self.supervisor_url
@@ -187,14 +225,25 @@ class ComfyUIClient:
         def _probe() -> bool:
             try:
                 kwargs: dict[str, Any] = {"timeout": 3}
-                if requests.get is _ORIG_REQUESTS_GET and _is_private_or_loopback_url(sup):
-                    kwargs["proxies"] = {"http": None, "https": None}
+                proxies = self._proxies_for_url(sup)
+                if requests.get is _ORIG_REQUESTS_GET and proxies is not None:
+                    kwargs["proxies"] = proxies
                 resp = requests.get(f"{sup}/health", **kwargs)
                 if resp.status_code == 200:
+                    self.last_supervisor_probe_error = None
+                    self.last_supervisor_probe_blocked_by_sandbox = False
                     return True
                 resp2 = requests.get(f"{sup}/status", **kwargs)
-                return resp2.status_code == 200
-            except Exception:
+                if resp2.status_code == 200:
+                    self.last_supervisor_probe_error = None
+                    self.last_supervisor_probe_blocked_by_sandbox = False
+                    return True
+                self.last_supervisor_probe_error = f"HTTP {resp2.status_code}"
+                self.last_supervisor_probe_blocked_by_sandbox = False
+                return False
+            except Exception as exc:
+                self.last_supervisor_probe_error = f"{type(exc).__name__}: {exc}"
+                self.last_supervisor_probe_blocked_by_sandbox = is_sandbox_permission_error(exc)
                 return False
 
         return bool(self._cached_probe("supervisor_health", sup, _probe))
@@ -218,8 +267,9 @@ class ComfyUIClient:
             "json": {"port": port, "unit": unit, "timeoutSec": timeout_sec},
             "timeout": timeout_sec + 30,
         }
-        if requests.post is _ORIG_REQUESTS_POST and _is_private_or_loopback_url(sup):
-            kwargs["proxies"] = {"http": None, "https": None}
+        proxies = self._proxies_for_url(sup)
+        if requests.post is _ORIG_REQUESTS_POST and proxies is not None:
+            kwargs["proxies"] = proxies
         try:
             resp = requests.post(f"{sup}/ensure", **kwargs)
             resp.raise_for_status()
@@ -246,13 +296,15 @@ class ComfyUIClient:
         return _is_private_or_loopback_url(self.server_url)
 
     def _http_get(self, url: str, **kwargs: Any) -> Any:
-        if requests.get is _ORIG_REQUESTS_GET and self._should_bypass_proxy():
-            kwargs.setdefault("proxies", {"http": None, "https": None})
+        proxies = self._proxies_for_url(url)
+        if requests.get is _ORIG_REQUESTS_GET and proxies is not None:
+            kwargs.setdefault("proxies", proxies)
         return requests.get(url, **kwargs)
 
     def _http_post(self, url: str, **kwargs: Any) -> Any:
-        if requests.post is _ORIG_REQUESTS_POST and self._should_bypass_proxy():
-            kwargs.setdefault("proxies", {"http": None, "https": None})
+        proxies = self._proxies_for_url(url)
+        if requests.post is _ORIG_REQUESTS_POST and proxies is not None:
+            kwargs.setdefault("proxies", proxies)
         return requests.post(url, **kwargs)
 
     def _cached_probe(self, kind: str, key: Any, fn: Callable[[], Any]) -> Any:
@@ -296,8 +348,16 @@ class ComfyUIClient:
         def _probe() -> bool:
             try:
                 resp = self._http_get(f"{self.server_url}/system_stats", timeout=5)
-                return resp.status_code == 200
-            except Exception:
+                if resp.status_code == 200:
+                    self.last_probe_error = None
+                    self.last_probe_blocked_by_sandbox = False
+                    return True
+                self.last_probe_error = f"HTTP {resp.status_code}"
+                self.last_probe_blocked_by_sandbox = False
+                return False
+            except Exception as exc:
+                self.last_probe_error = f"{type(exc).__name__}: {exc}"
+                self.last_probe_blocked_by_sandbox = is_sandbox_permission_error(exc)
                 return False
 
         return bool(self._cached_probe("health", None, _probe))
