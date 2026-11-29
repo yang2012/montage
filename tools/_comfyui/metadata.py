@@ -26,6 +26,7 @@ COMFYUI_SETUP_OFFER: dict[str, Any] = {
         "comfyui_video": "COMFYUI_VIDEO_SERVER_URL",
         "comfyui_music": "COMFYUI_MUSIC_SERVER_URL",
         "minimax_h3_local_image": "COMFYUI_IMAGE_SERVER_URL",
+        "qwen_image_21_local": "COMFYUI_IMAGE_SERVER_URL",
         "minimax_h3_local_video": "COMFYUI_VIDEO_SERVER_URL",
         "seedvr2_local_upscale": "COMFYUI_VIDEO_SERVER_URL",
     },
@@ -154,6 +155,28 @@ BUNDLED_MODEL_STACKS: dict[str, list[dict[str, Any]]] = {
             "name": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
             "destination_hint": "ComfyUI/models/loras/",
             "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/loras",
+        },
+    ],
+    "qwen-image-2.1-turbo-local": [
+        {
+            "role": "diffusion_model",
+            "name": "qwen_image_2.1_turbo_int8_convrot.safetensors",
+            "quantization": "INT8 ConvRot",
+            "destination_hint": "ComfyUI/models/diffusion_models/",
+            "download_url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+        },
+        {
+            "role": "text_encoder",
+            "name": "qwen3vl_8b_int8_convrot.safetensors",
+            "quantization": "INT8 ConvRot",
+            "destination_hint": "ComfyUI/models/text_encoders/",
+            "download_url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+        },
+        {
+            "role": "vae",
+            "name": "qwen_image_2.1_vae_bf16.safetensors",
+            "destination_hint": "ComfyUI/models/vae/",
+            "download_url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors",
         },
     ],
     "seedvr2-3b-local": [

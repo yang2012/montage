@@ -672,7 +672,23 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    model = WhisperModel(str(args.model.expanduser().resolve()), device="cuda", compute_type="float16")
+    model_path = str(args.model.expanduser().resolve())
+    device = "cpu"
+    compute_type = "int8"
+    try:
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count() > 0:
+            device = "cuda"
+            compute_type = "float16"
+    except Exception:
+        pass
+    try:
+        model = WhisperModel(model_path, device=device, compute_type=compute_type)
+    except ValueError:
+        device = "cpu"
+        compute_type = "int8"
+        model = WhisperModel(model_path, device=device, compute_type=compute_type)
     lang = None if args.language in ("", "auto") else args.language
     segments_iter, info = model.transcribe(
         str(args.audio.resolve()),
