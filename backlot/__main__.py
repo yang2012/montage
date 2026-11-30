@@ -16,6 +16,7 @@ import sys
 import time
 import urllib.request
 import webbrowser
+from pathlib import Path
 
 from backlot import DEFAULT_PORT
 
@@ -35,9 +36,77 @@ def _server_alive(port: int) -> bool:
         return False
 
 
-def _spawn_server(port: int) -> None:
-    """Start the server as a detached background process."""
-    cmd = [sys.executable, "-m", "backlot", "serve", "--port", str(port)]
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def _server_log_path() -> Path:
+    """Where the detached server's stdout/stderr lands (per attempt)."""
+    return _repo_root() / ".backlot" / "server.log"
+
+
+def _venv_python() -> Path | None:
+    """The repo's virtualenv interpreter, if it exists."""
+    root = _repo_root() / ".venv"
+    candidates = (
+        root / "Scripts" / "python.exe",  # Windows
+        root / "bin" / "python",  # POSIX
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _can_import_deps(interpreter: str) -> bool:
+    """True when *interpreter* can actually run the board server."""
+    try:
+        proc = subprocess.run(
+            [interpreter, "-c", "import fastapi, uvicorn"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _pick_interpreter() -> str:
+    """Prefer the caller's interpreter, fall back to the repo venv.
+
+    The board is often launched by an agent that ran a bare ``python -m
+    backlot`` with a system interpreter that has uvicorn but not fastapi.
+    Spawning that interpreter produced an instant, silent crash; the venv is
+    the environment the server's dependencies are installed into.
+    """
+    candidates: list[str] = [sys.executable]
+    venv = _venv_python()
+    if venv is not None and str(venv) != sys.executable:
+        candidates.append(str(venv))
+    for candidate in candidates:
+        if _can_import_deps(candidate):
+            return candidate
+    return sys.executable
+
+
+def _read_log_tail(path: Path, max_lines: int = 15) -> list[str]:
+    """Best-effort tail of the server log for startup-failure reporting."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [line[:300] for line in lines if line.strip()][-max_lines:]
+
+
+def _spawn_server(port: int) -> subprocess.Popen:
+    """Start the server detached, keeping its output for failure diagnosis."""
+    interpreter = _pick_interpreter()
+    if interpreter != sys.executable:
+        print(f"backlot: current interpreter lacks fastapi/uvicorn — using {interpreter}")
+    log_path = _server_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [interpreter, "-m", "backlot", "serve", "--port", str(port)]
     kwargs: dict = {
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -49,25 +118,51 @@ def _spawn_server(port: int) -> None:
         )
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(cmd, **kwargs)
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+        log.write(f"$ {' '.join(cmd)}\n")
+        log.flush()
+        kwargs["stdout"] = log
+        kwargs["stderr"] = subprocess.STDOUT
+        proc = subprocess.Popen(cmd, **kwargs)
+    proc.backlot_interpreter = interpreter  # remembered for the retry hint
+    return proc
+
+
+def _report_failure(proc: subprocess.Popen | None, port: int) -> int:
+    """Print why startup failed, then continue without the board."""
+    if proc is not None and proc.poll() is not None:
+        print("backlot: server exited during startup — continuing without the board")
+    else:
+        print("backlot: server did not come up in time — continuing without the board")
+    tail = _read_log_tail(_server_log_path())
+    if tail:
+        print(f"backlot: last output from the server ({_server_log_path()}):")
+        for line in tail:
+            print(f"  {line}")
+    interpreter = getattr(proc, "backlot_interpreter", None) or sys.executable
+    print(f"backlot: retry in the foreground with: {interpreter} -m backlot serve --port {port}")
+    return 1
 
 
 def cmd_open(project_id: str | None) -> int:
     port = _port()
     if not _server_alive(port):
         try:
-            _spawn_server(port)
+            proc = _spawn_server(port)
         except Exception as exc:
             print(f"backlot: could not start server ({exc}) — continuing without the board")
             return 1
         deadline = time.time() + 15
         while time.time() < deadline:
+            # A dead child is a definitive failure: report it now instead of
+            # waiting out the deadline and blaming the clock.
+            if proc.poll() is not None:
+                return _report_failure(proc, port)
             if _server_alive(port):
                 break
-            time.sleep(0.4)
+            time.sleep(0.25)
         else:
-            print("backlot: server did not come up in time — continuing without the board")
-            return 1
+            return _report_failure(proc, port)
     url = f"http://127.0.0.1:{port}/"
     if project_id:
         url = f"http://127.0.0.1:{port}/p/{project_id}"
